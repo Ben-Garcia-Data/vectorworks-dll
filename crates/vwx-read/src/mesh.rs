@@ -1527,7 +1527,9 @@ fn mm_of(v: &crate::records::Value) -> f64 {
 /// later one is the decimal mark; a lone comma groups thousands only as "1,200" does.
 fn parse_number(text: &str) -> Option<(f64, String)> {
     let b = text.as_bytes();
-    let mut k = text.len() - text.trim_start().len();
+    // the importer's \s: ASCII whitespace (with vertical tab) only, never a no-break space
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
+    let mut k = text.len() - text.trim_start_matches(space).len();
     let start = k;
     if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
         k += 1;
@@ -1546,7 +1548,7 @@ fn parse_number(text: &str) -> Option<(f64, String)> {
         return None;
     }
     let mut num = text[start..k].to_string();
-    let rest = text[k..].trim_start();
+    let rest = text[k..].trim_start_matches(space);
     let unit: String = rest.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '#').collect::<String>().to_lowercase();
     while num.ends_with('.') || num.ends_with(',') {
         num.pop();
@@ -1920,6 +1922,13 @@ pub(crate) mod tests {
         assert_eq!(parse_number(",5"), Some((0.5, String::new())));
         assert_eq!(parse_number("12'"), Some((12.0, String::new())));
         assert_eq!(parse_number("ft"), None);
+        // only ASCII whitespace is skipped: a no-break space ends the number or stops it
+        assert_eq!(parse_number("3\u{a0}ft"), Some((3.0, String::new())));
+        assert_eq!(parse_number("0.5\u{a0}m"), Some((0.5, String::new())));
+        assert_eq!(parse_number("\u{a0}3 m"), None);
+        assert_eq!(parse_number("\t3 m"), Some((3.0, "m".to_string())));
+        assert!(truss(&[("ItemType", text("Line")), ("Length", text("3\u{a0}ft"))]));
+        assert!(!truss(&[("ItemType", text("Line")), ("Length", text("\u{a0}3 m"))]));
     }
 
     #[test]
