@@ -429,25 +429,21 @@ pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
 }
 
 /// Ends the piece of `sheet` that object `c` is: the lines `builder` drew of it (then cleared),
-/// the region it fills when it is a closed shape filled in one colour, and its texts, placed by
-/// `place`. An object that draws nothing gives no piece.
+/// the regions it fills (a closed shape filled in one colour, or each such shape a group of it
+/// holds, groups within groups too), and its texts, placed by `place`. An object that draws
+/// nothing gives no piece.
 fn add_piece(raw: &Raw, builder: &mut Builder<'_, '_>, sheet: &mut vwx_model::Sheet, c: usize, place: &Affine, viewport: Option<u64>) {
     let before = (sheet.lines.len(), sheet.texts.len(), sheet.fills.len());
     let r = &raw.records[c];
-    if matches!(r.kind(), kind::POLYGON | kind::POLYLINE | kind::RECTANGLE | kind::OVAL | kind::ROUNDED_RECTANGLE) {
-        let class = raw.by_ref.get(&r.class_id()).map(|&k| &raw.records[k]).filter(|k| k.kind() == kind::CLASS);
-        let outline = shapes::outline(r).filter(|o| o.len() >= 3 && o.iter().flatten().all(|x| x.is_finite()));
-        if let Some(outline) = outline.filter(|_| shapes::closed(r) && shapes::filled(r, class)) {
-            let color = shapes::fill_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(DEFAULT_COLOR);
-            let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
-            // (a hatch is drawn as lines; its background, if any, is the fill)
-            if let Some(color) = styles::filling(raw, c, class, &outline, builder.paper, color, pen).color {
-                let on_sheet = |p: &P2| {
-                    let q = place.apply([p[0], p[1], 0.0]);
-                    [(q[0] * SCALE) as f32, (q[1] * SCALE) as f32]
-                };
-                sheet.fills.push(vwx_model::Fill { id: c as u64, outline: outline.iter().map(on_sheet).collect(), color });
+    // (a group has no placement of its own: what it holds is placed as it is)
+    let mut todo = vec![(c, 0)];
+    while let Some((s, depth)) = todo.pop() {
+        if raw.records[s].kind() == kind::GROUP {
+            if depth < MAX_DEPTH {
+                todo.extend(raw.children[s].iter().rev().map(|&k| (k, depth + 1)));
             }
+        } else {
+            add_fill(raw, builder.paper, sheet, s, place);
         }
     }
     for batch in std::mem::take(&mut builder.batches).into_values() {
@@ -468,6 +464,28 @@ fn add_piece(raw: &Raw, builder: &mut Builder<'_, '_>, sheet: &mut vwx_model::Sh
         fills: fills as u32,
         texts: texts as u32,
     });
+}
+
+/// Adds to `sheet` the region object `c` fills, placed by `place`, when it is a closed shape
+/// filled in one colour (`paper`: the scale its hatches are drawn at).
+fn add_fill(raw: &Raw, paper: f64, sheet: &mut vwx_model::Sheet, c: usize, place: &Affine) {
+    let r = &raw.records[c];
+    if !matches!(r.kind(), kind::POLYGON | kind::POLYLINE | kind::RECTANGLE | kind::OVAL | kind::ROUNDED_RECTANGLE) {
+        return;
+    }
+    let class = raw.by_ref.get(&r.class_id()).map(|&k| &raw.records[k]).filter(|k| k.kind() == kind::CLASS);
+    let outline = shapes::outline(r).filter(|o| o.len() >= 3 && o.iter().flatten().all(|x| x.is_finite()));
+    let Some(outline) = outline.filter(|_| shapes::closed(r) && shapes::filled(r, class)) else { return };
+    let color = shapes::fill_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(DEFAULT_COLOR);
+    let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+    // (a hatch is drawn as lines; its background, if any, is the fill)
+    if let Some(color) = styles::filling(raw, c, class, &outline, paper, color, pen).color {
+        let on_sheet = |p: &P2| {
+            let q = place.apply([p[0], p[1], 0.0]);
+            [(q[0] * SCALE) as f32, (q[1] * SCALE) as f32]
+        };
+        sheet.fills.push(vwx_model::Fill { id: c as u64, outline: outline.iter().map(on_sheet).collect(), color });
+    }
 }
 
 /// The outline of the crop of viewport `c` on its sheet (metres): the shape its group tagged
@@ -2113,6 +2131,30 @@ pub(crate) mod tests {
         let outline = &sheet.fills[0].outline;
         let (lo, hi) = outline.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
         assert!(lo[0].abs() < 1e-6 && lo[1].abs() < 1e-6 && (hi[0] - 0.04).abs() < 1e-6 && (hi[1] - 0.02).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn a_filled_shape_in_a_group_on_a_sheet_gives_its_fill_with_the_group() {
+        let mut sheet = layer("001", 0.0);
+        sheet[0x24c] = 2;
+        // a group holding a rectangle of 40 x 20 mm from the origin, filled, no pen
+        let mut block = record(kind::RECTANGLE, 188, &[(0xa4, 1.0), (0xac, 40.0), (0xb4, 20.0)]);
+        block[0x64] = 1;
+        let records = vec![
+            tagged(sheet, 1, 1, 0),
+            tagged(record(kind::GROUP, 204, &[]), 2, 0, 0),
+            tagged(block, 3, 0, 0),
+            tagged(record(kind::END, 88, &[]), 3, 0, 0),
+            tagged(record(kind::END, 88, &[]), 2, 0, 0),
+        ];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let sheet = &sheets(&raw)[0];
+        // one piece, the group (record 1), taking the fill of the rectangle (record 2)
+        assert_eq!(sheet.fills.len(), 1);
+        assert_eq!(sheet.fills[0].id, 2);
+        assert_eq!(sheet.pieces.len(), 1);
+        assert_eq!((sheet.pieces[0].id, sheet.pieces[0].fills), (1, 1));
     }
 
     #[test]
