@@ -190,6 +190,11 @@ fn text_of(raw: &Raw, c: usize, place: &Affine, layer: &str, depth: usize, out: 
                 height: (t.height * k * SCALE) as f32,
                 size: t.size as f32,
                 lines: t.lines,
+                rotation: {
+                    let x = place.direction([1.0, 0.0, 0.0]);
+                    let turn = x[1].atan2(x[0]).to_degrees();
+                    if turn.abs() < 1e-6 { 0.0 } else { turn as f32 }
+                },
             });
         }
         // (a dimension holds its lines and, in a group, its text, where they are drawn)
@@ -386,8 +391,17 @@ pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
             sheet.fills.extend(filled);
             // the layers and classes it names, by their visibility there
             let named = |list: &[(u32, i16)], visibility: i16| -> Vec<String> { list.iter().filter(|(_, v)| *v == visibility).filter_map(|(n, _)| raw.names.get(n).cloned()).collect() };
-            let greyed_layers: Vec<String> =
-                design_layers.iter().filter(|(number, _)| v.layers.iter().any(|(n, visibility)| n == number && *visibility == 2)).map(|(_, name)| name.clone()).collect();
+            // (a list of layers not read hides none: it would hide them all)
+            let greyed_layers: Vec<String> = if !v.layers_read {
+                Vec::new()
+            } else {
+                design_layers.iter().filter(|(number, _)| v.layers.iter().any(|(n, visibility)| n == number && *visibility == 2)).map(|(_, name)| name.clone()).collect()
+            };
+            let hidden_layers: Vec<String> = if !v.layers_read {
+                Vec::new()
+            } else {
+                design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect()
+            };
             sheet.viewports.push(vwx_model::Viewport {
                 id: c as u64,
                 name: raw.name(c).unwrap_or_default().to_string(),
@@ -400,11 +414,12 @@ pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
                 // a section viewport keeps what it cuts in a group tagged `hcsc`
                 section: raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP).any(|&g| tagged(raw, g, &[b"hcsc"])),
                 // it shows the design layers it names as visible or greyed, and no others
-                hidden_layers: design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect(),
+                hidden_layers,
                 hidden_classes: named(&v.classes, -1),
                 greyed_layers,
                 greyed_classes: named(&v.classes, 2),
                 crop: crop(raw, c, &v),
+                layers_read: v.layers_read,
             });
         }
         sheet.paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
@@ -413,27 +428,44 @@ pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
     out
 }
 
-/// Ends the piece of `sheet` that object `c` is: the lines `builder` drew of it (then cleared)
-/// and its texts, placed by `place`. An object that draws nothing gives no piece.
+/// Ends the piece of `sheet` that object `c` is: the lines `builder` drew of it (then cleared),
+/// the region it fills when it is a closed shape filled in one colour, and its texts, placed by
+/// `place`. An object that draws nothing gives no piece.
 fn add_piece(raw: &Raw, builder: &mut Builder<'_, '_>, sheet: &mut vwx_model::Sheet, c: usize, place: &Affine, viewport: Option<u64>) {
-    let before = (sheet.lines.len(), sheet.texts.len());
+    let before = (sheet.lines.len(), sheet.texts.len(), sheet.fills.len());
+    let r = &raw.records[c];
+    if matches!(r.kind(), kind::POLYGON | kind::POLYLINE | kind::RECTANGLE | kind::OVAL | kind::ROUNDED_RECTANGLE) {
+        let class = raw.by_ref.get(&r.class_id()).map(|&k| &raw.records[k]).filter(|k| k.kind() == kind::CLASS);
+        let outline = shapes::outline(r).filter(|o| o.len() >= 3 && o.iter().flatten().all(|x| x.is_finite()));
+        if let Some(outline) = outline.filter(|_| shapes::closed(r) && shapes::filled(r, class)) {
+            let color = shapes::fill_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(DEFAULT_COLOR);
+            let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+            // (a hatch is drawn as lines; its background, if any, is the fill)
+            if let Some(color) = styles::filling(raw, c, class, &outline, builder.paper, color, pen).color {
+                let on_sheet = |p: &P2| {
+                    let q = place.apply([p[0], p[1], 0.0]);
+                    [(q[0] * SCALE) as f32, (q[1] * SCALE) as f32]
+                };
+                sheet.fills.push(vwx_model::Fill { id: c as u64, outline: outline.iter().map(on_sheet).collect(), color });
+            }
+        }
+    }
     for batch in std::mem::take(&mut builder.batches).into_values() {
         let point = |k: u32| [batch.mesh.positions[3 * k as usize], batch.mesh.positions[3 * k as usize + 1]];
         sheet.lines.extend(batch.mesh.lines.as_chunks::<2>().0.iter().map(|pair| [point(pair[0]), point(pair[1])]));
     }
     text_of(raw, c, place, &sheet.number, 0, &mut sheet.texts);
-    let (lines, texts) = (sheet.lines.len() - before.0, sheet.texts.len() - before.1);
-    if lines + texts == 0 {
+    let (lines, texts, fills) = (sheet.lines.len() - before.0, sheet.texts.len() - before.1, sheet.fills.len() - before.2);
+    if lines + texts + fills == 0 {
         return;
     }
-    let r = &raw.records[c];
     sheet.pieces.push(vwx_model::SheetPiece {
         id: c as u64,
         kind: crate::kinds::name(r.kind()).to_string(),
         plugin: (r.kind() == kind::PLUG_IN_OBJECT).then(|| crate::records::plug_in(raw, c).cloned()).flatten(),
         viewport,
         lines: lines as u32,
-        fills: 0,
+        fills: fills as u32,
         texts: texts as u32,
     });
 }
@@ -1996,7 +2028,8 @@ pub(crate) mod tests {
         let v = &sheet.viewports[0];
         assert_eq!((v.name.as_str(), v.min, v.max, v.scale, v.forward), ("GF Plan", [-0.369, 0.027], [0.172, 0.275], 50.0, [0.0, 0.0, -1.0]));
         assert_eq!(v.origin, [-0.2, 0.1]);
-        // it names no layers: it shows none of the design layers (here there are none)
+        // it names no layers: a list not read, which hides nothing
+        assert!(!v.layers_read);
         assert!(v.hidden_layers.is_empty() && v.hidden_classes.is_empty());
         // its own line, and the line its viewport keeps: 100 mm long on the sheet, from the origin of the view
         // then the annotation of the viewport (50 mm on the sheet), then the line the viewport keeps
@@ -2061,6 +2094,25 @@ pub(crate) mod tests {
         let (lo, hi) = crop.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
         assert!((lo[0] + 0.05).abs() < 1e-6 && (lo[1] + 0.025).abs() < 1e-6 && (hi[0] - 0.05).abs() < 1e-6 && (hi[1] - 0.025).abs() < 1e-6, "{lo:?} {hi:?}");
         assert!(sheet.viewports[1].crop.is_empty());
+    }
+
+    #[test]
+    fn a_filled_shape_on_a_sheet_gives_its_fill_with_its_piece() {
+        let mut sheet = layer("001", 0.0);
+        sheet[0x24c] = 2;
+        // a rectangle of 40 x 20 mm from the origin, filled, no pen
+        let mut block = record(kind::RECTANGLE, 188, &[(0xa4, 1.0), (0xac, 40.0), (0xb4, 20.0)]);
+        block[0x64] = 1;
+        let records = vec![tagged(sheet, 1, 1, 0), tagged(block, 2, 0, 0), tagged(record(kind::END, 88, &[]), 2, 0, 0)];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let sheet = &sheets(&raw)[0];
+        assert_eq!(sheet.fills.len(), 1);
+        assert_eq!(sheet.pieces.len(), 1);
+        assert_eq!((sheet.pieces[0].id, sheet.pieces[0].fills), (2, 1));
+        let outline = &sheet.fills[0].outline;
+        let (lo, hi) = outline.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        assert!(lo[0].abs() < 1e-6 && lo[1].abs() < 1e-6 && (hi[0] - 0.04).abs() < 1e-6 && (hi[1] - 0.02).abs() < 1e-6, "{lo:?} {hi:?}");
     }
 
     #[test]

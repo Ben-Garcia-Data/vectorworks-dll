@@ -137,19 +137,23 @@ pub fn open_with_entities(data: &[u8]) -> Result<(Document, Vec<serde_json::Valu
     Ok((doc, entities))
 }
 
-/// The sheet layers of a document, object by object (see [`vwx_model::Sheet::pieces`]), and
-/// its worksheets with where they are placed: what an importer needs to rebuild its sheets,
-/// without drawing the model.
-pub fn sheets(data: &[u8]) -> Result<(Vec<vwx_model::Sheet>, Vec<vwx_model::Worksheet>)> {
-    let unpacked = unpack(data)?;
-    let raw = Raw::new(&unpacked)?;
-    Ok((mesh::sheets(&raw), worksheet::read(&raw)))
+/// What an importer needs from one unpacking of the file (see [`open_for_import`]).
+pub struct ForImport {
+    pub doc: Document,
+    pub entities: Vec<serde_json::Value>,
+    /// The symbol definitions placed in the model, each drawn on its own once.
+    pub forms: Vec<mesh::DefinitionForm>,
+    /// The sheet layers object by object (see [`vwx_model::Sheet::pieces`]) and the
+    /// worksheets with where they are placed; `None` when reading them failed (a panic,
+    /// caught), which leaves the rest of the import whole.
+    pub sheets: Option<(Vec<vwx_model::Sheet>, Vec<vwx_model::Worksheet>)>,
 }
 
-/// What an importer needs from one unpacking of the file: [`open_with_entities`] and the
-/// symbol definitions placed in the model drawn on their own ([`mesh::definitions`] of
-/// [`mesh::placed_definitions`]), so each is turned into the importer's form once.
-pub fn open_for_import(data: &[u8]) -> Result<(Document, Vec<serde_json::Value>, Vec<mesh::DefinitionForm>)> {
+/// What an importer needs from one unpacking of the file: [`open_with_entities`], the symbol
+/// definitions placed in the model drawn on their own ([`mesh::definitions`] of
+/// [`mesh::placed_definitions`]), so each is turned into the importer's form once, and the
+/// sheet layers with the worksheets placed on them, without drawing the model.
+pub fn open_for_import(data: &[u8]) -> Result<ForImport> {
     let unpacked = unpack(data)?;
     let raw = Raw::new(&unpacked)?;
     let mut doc = document(&raw, info_of(&unpacked, data.len(), 0));
@@ -157,7 +161,8 @@ pub fn open_for_import(data: &[u8]) -> Result<(Document, Vec<serde_json::Value>,
     link_layers(&mut doc.layers, &doc.settings.stories);
     let entities = entities::entities(&raw);
     let forms = mesh::definitions(&raw, &mesh::placed_definitions(&raw));
-    Ok((doc, entities, forms))
+    let sheets = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (mesh::sheets(&raw), worksheet::read(&raw)))).ok();
+    Ok(ForImport { doc, entities, forms, sheets })
 }
 
 /// Gives each layer the story it belongs to: the story that has a level on it.

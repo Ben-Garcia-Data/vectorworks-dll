@@ -582,6 +582,10 @@ pub struct Viewport {
     /// that of the crop.
     #[serde(default)]
     pub crop: Vec<[f32; 2]>,
+    /// True when its list of layers was read: only then do `hidden_layers` and `greyed_layers`
+    /// say what it hides (a list not read hides nothing).
+    #[serde(default)]
+    pub layers_read: bool,
 }
 
 /// A text of the document (metres, Z up).
@@ -599,6 +603,10 @@ pub struct Text {
     /// The size of its letters in points on paper.
     pub size: f32,
     pub lines: u16,
+    /// How far it is turned, counterclockwise in degrees: by what places it (a turned plug-in
+    /// object); its own turn is not read yet.
+    #[serde(default)]
+    pub rotation: f32,
 }
 
 /// A saved view: the way the model is looked at (Z up; unit vectors).

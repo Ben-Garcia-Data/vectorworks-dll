@@ -112,6 +112,9 @@ pub struct Viewport {
     /// visibility there (0 visible, -1 invisible, 2 greyed).
     pub layers: Vec<(u32, i16)>,
     pub classes: Vec<(u32, i16)>,
+    /// True when its list of layers was read whole: both counts there, not zero layers, and
+    /// every entry read. Otherwise `layers` says nothing of what it hides.
+    pub layers_read: bool,
 }
 
 /// Where the fields of a viewport record lie: they move with the version that saved the file,
@@ -188,11 +191,14 @@ pub fn viewport(r: &Record) -> Option<Viewport> {
     let scale = real(r, l.scale).filter(|s| *s > 0.0).unwrap_or(1.0);
     let at = xyz(r, l.origin)?;
     let axes = axes_of(&placement(r, l.axes)?)?;
-    let (layer_count, class_count) = (le::u16(r.bytes, l.counts).unwrap_or(0) as usize, le::u16(r.bytes, l.counts + 2).unwrap_or(0) as usize);
+    let counts = le::u16(r.bytes, l.counts).zip(le::u16(r.bytes, l.counts + 2));
+    let (layer_count, class_count) = counts.map_or((0, 0), |(a, b)| (a as usize, b as usize));
     let entry = |k: usize| Some((le::u32(r.bytes, l.counts + 4 + 8 * k)?, le::u16(r.bytes, l.counts + 8 + 8 * k)? as i16));
     let layers: Vec<(u32, i16)> = (0..layer_count).map_while(entry).collect();
     let classes: Vec<(u32, i16)> = (layer_count..layer_count + class_count).map_while(entry).collect();
-    Some(Viewport { min: [left, bottom], max: [right, top], scale, origin: [at[0] / scale, at[1] / scale], axes, layers, classes })
+    // a viewport shows some layer: no layers named is a list that was not read
+    let layers_read = counts.is_some() && layer_count > 0 && layers.len() == layer_count;
+    Some(Viewport { min: [left, bottom], max: [right, top], scale, origin: [at[0] / scale, at[1] / scale], axes, layers, classes, layers_read })
 }
 
 /// The way a view looks at the model (type 43, a child of a saved view or of a layer): at 0x9c
@@ -879,7 +885,14 @@ pub(crate) mod tests {
         bytes[0x366..0x368].copy_from_slice(&[0xff, 0xff]);
         let v = viewport(&rec(&bytes)).unwrap();
         assert_eq!((v.layers.as_slice(), v.classes.as_slice()), (&[(47, 0)][..], &[(130, -1)][..]));
+        assert!(v.layers_read);
         assert_eq!((v.min, v.max, v.scale), ([-477.0, -125.0], [48.0, 106.0], 50.0));
+        // a list cut short (two layers counted, one there) is not read
+        let mut short = bytes.clone();
+        short[0x356] = 2;
+        short[0x358] = 0;
+        short.truncate(0x35a + 8);
+        assert!(!viewport(&rec(&short)).unwrap().layers_read);
         assert!((v.origin[0] + 316.922).abs() < 1e-9 && (v.origin[1] + 97.064).abs() < 1e-9);
         assert_eq!(v.axes, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]);
         // one that was never drawn (made by a script) has no box
