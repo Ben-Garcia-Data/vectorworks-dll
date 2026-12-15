@@ -139,22 +139,44 @@ pub fn utf16(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// The texts of a layer record (type 31), one after the other from 0x2a2, each a `u32` length
-/// in bytes and UTF-16LE: its name, its title (a sheet layer: `001`, `House plans`) and the
-/// level it belongs to (a design layer: `Top of Slab`).
+/// The texts of a layer record (type 31): each a `u32` length in bytes and UTF-16LE, its name,
+/// its title (a sheet layer: `001`, `House plans`) and the level it belongs to (a design layer:
+/// `Top of Slab`). They close the record, but where they start moves with the version that saved
+/// the file (0x28e by 2020, 0x292 by 2021-2024, 0x2a4 by 2025, 0x2a2 by 2026), so they are found
+/// as the run of two to four texts, the first a non-empty name, that ends exactly at the end of
+/// the record. The fixed fields before them move with them (see [`layer_texts_at`]).
 pub fn layer_texts(record: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut at = 0x2a2;
-    while out.len() < 3 {
-        let Some(len) = le::u32(record, at).map(|l| l as usize).filter(|l| l.is_multiple_of(2) && *l <= 2048) else { break };
-        let Some(text) = record.get(at + 4..at + 4 + len) else { break };
-        out.push(utf16(text));
-        at += 4 + len;
-    }
-    out
+    layer_texts_at(record).map(|(_, t)| t).unwrap_or_default()
 }
 
-/// The name of a layer (see [`layer_texts`]); its elevation is an `f64` at 0x20e.
+/// The texts of a layer record (see [`layer_texts`]) and the offset they start at.
+pub fn layer_texts_at(record: &[u8]) -> Option<(usize, Vec<String>)> {
+    fn run(record: &[u8], start: usize) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut at = start;
+        while at < record.len() && out.len() < 4 {
+            let len = le::u32(record, at).map(|l| l as usize).filter(|l| l.is_multiple_of(2) && *l <= 2048)?;
+            let text = record.get(at + 4..at + 4 + len)?;
+            out.push(utf16(text));
+            at += 4 + len;
+        }
+        let named = out.first().is_some_and(|n| !n.is_empty() && !n.chars().any(char::is_control));
+        (at == record.len() && out.len() >= 2 && named).then_some(out)
+    }
+    (0x280..=0x2c0).step_by(2).find_map(|start| run(record, start).map(|t| (start, t)))
+}
+
+/// How far the fixed fields of a layer record sit from where they are in a file saved by 2026
+/// (texts at 0x2a2), the layout the offsets below are given in.
+fn layer_shift(record: &[u8]) -> isize {
+    layer_texts_at(record).map_or(0, |(start, _)| start as isize - 0x2a2)
+}
+
+fn layer_at(record: &[u8], at_2026: usize) -> Option<usize> {
+    usize::try_from(at_2026 as isize + layer_shift(record)).ok()
+}
+
+/// The name of a layer (see [`layer_texts`]); its elevation is an `f64` at 0x20e (2026 layout).
 pub fn layer_name(record: &[u8]) -> Option<String> {
     layer_texts(record).into_iter().next()
 }
@@ -167,10 +189,10 @@ pub fn class_hidden(record: &[u8]) -> bool {
 }
 
 /// True for a sheet layer (a drawing sheet with viewports) rather than a design layer: the byte
-/// at 0x24c of a layer record is 1 for a design layer and 2 for a sheet layer (the five sheets
+/// at 0x24c of a layer record (2026 layout, see [`layer_texts`]) is 1 for a design layer and 2 for a sheet layer (the five sheets
 /// of `Residential New Construction.sta`; the numbers the scripting interface gives).
 pub fn layer_is_sheet(record: &[u8]) -> bool {
-    record.get(0x24c) == Some(&2)
+    layer_at(record, 0x24c).and_then(|at| record.get(at)) == Some(&2)
 }
 
 /// True for a layer Vectorworks keeps for itself: named `__NNA_PrivateLayer` (32 of them in a
@@ -193,5 +215,5 @@ pub fn layer_hidden(record: &[u8]) -> bool {
 }
 
 pub fn layer_elevation(record: &[u8]) -> f64 {
-    le::f64(record, 0x20e).filter(|z| z.is_finite()).unwrap_or(0.0)
+    layer_at(record, 0x20e).and_then(|at| le::f64(record, at)).filter(|z| z.is_finite()).unwrap_or(0.0)
 }

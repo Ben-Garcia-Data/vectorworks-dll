@@ -1,4 +1,5 @@
-//! Entities: every plug-in object, symbol instance, symbol definition and group of a file with what an importer
+//! Entities: every plug-in object, symbol instance, symbol definition and group of a file, and
+//! the loose shapes placed straight on a design layer (kind "geometry"), with what an importer
 //! needs to rebuild it as an object of its own: its plug-in, its placement, the symbol it
 //! places, where it sits in the tree and every record attached to it, decoded or not.
 //!
@@ -86,17 +87,37 @@ fn contents(raw: &Raw, i: usize) -> Map<String, Value> {
     counts.into_iter().map(|(k, n)| (k.to_string(), json!(n))).collect()
 }
 
+/// A drawn shape of its own (2D or 3D), as opposed to a container, attribute or bookkeeping
+/// record.
+fn is_shape(k: u8) -> bool {
+    matches!(
+        k,
+        kind::LINE | kind::TEXT | kind::RECTANGLE | kind::OVAL | kind::POLYGON | kind::ARC
+            | kind::ROUNDED_RECTANGLE | kind::POLYLINE | kind::EXTRUDE | kind::POLYGON_3D | kind::MESH
+            | kind::SWEEP | kind::MULTIPLE_EXTRUDE | kind::DIMENSION | kind::WALL | kind::CSG_SOLID
+            | kind::NURBS_CURVE | kind::NURBS_SURFACE | kind::SOLID | kind::LOCUS | kind::LOCUS_3D
+    )
+}
+
 /// The entities of a document, as JSON.
 pub fn entities(raw: &Raw) -> Vec<Value> {
     let mut out = Vec::new();
     for (i, r) in raw.records.iter().enumerate() {
         let k = r.kind();
-        if !matches!(k, kind::PLUG_IN_OBJECT | kind::SYMBOL | kind::GROUP | kind::SYMBOL_DEFINITION) {
+        let on_layer = raw.parents[i].is_some_and(|p| raw.records[p].kind() == kind::LAYER);
+        let loose = on_layer && is_shape(k);
+        if !loose && !matches!(k, kind::PLUG_IN_OBJECT | kind::SYMBOL | kind::GROUP | kind::SYMBOL_DEFINITION) {
             continue;
         }
         let mut e = Map::new();
         e.insert("id".into(), json!(i));
-        e.insert("kind".into(), json!(crate::kinds::name(k)));
+        if loose {
+            // a symbol tilted in 3D is stored as its loose shapes, like a shape drawn on the layer
+            e.insert("kind".into(), json!("geometry"));
+            e.insert("shape".into(), json!(crate::kinds::name(k)));
+        } else {
+            e.insert("kind".into(), json!(crate::kinds::name(k)));
+        }
         if let Some(name) = raw.name(i) {
             e.insert("name".into(), json!(name));
         }
@@ -122,6 +143,11 @@ pub fn entities(raw: &Raw) -> Vec<Value> {
                     e.insert("placement".into(), affine(&s.placement));
                     e.insert("definition".into(), json!(s.definition));
                     e.insert("definition_name".into(), json!(raw.names.get(&s.definition)));
+                }
+            }
+            kind::EXTRUDE => {
+                if let Some(x) = shapes::extrude(r) {
+                    e.insert("placement".into(), affine(&x.placement));
                 }
             }
             _ => {}
