@@ -137,6 +137,20 @@ pub fn open_with_entities(data: &[u8]) -> Result<(Document, Vec<serde_json::Valu
     Ok((doc, entities))
 }
 
+/// What an importer needs from one unpacking of the file: [`open_with_entities`] and the
+/// symbol definitions placed in the model drawn on their own ([`mesh::definitions`] of
+/// [`mesh::placed_definitions`]), so each is turned into the importer's form once.
+pub fn open_for_import(data: &[u8]) -> Result<(Document, Vec<serde_json::Value>, Vec<mesh::DefinitionForm>)> {
+    let unpacked = unpack(data)?;
+    let raw = Raw::new(&unpacked)?;
+    let mut doc = document(&raw, info_of(&unpacked, data.len(), 0));
+    doc.settings = docinfo::settings(&unpacked, &raw);
+    link_layers(&mut doc.layers, &doc.settings.stories);
+    let entities = entities::entities(&raw);
+    let forms = mesh::definitions(&raw, &mesh::placed_definitions(&raw));
+    Ok((doc, entities, forms))
+}
+
 /// Gives each layer the story it belongs to: the story that has a level on it.
 fn link_layers(layers: &mut [Layer], stories: &[vwx_model::Story]) {
     for layer in layers.iter_mut() {

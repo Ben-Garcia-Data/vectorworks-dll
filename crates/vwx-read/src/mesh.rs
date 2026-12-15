@@ -86,6 +86,8 @@ pub fn scene_and_drawn(raw: &Raw, info: Info) -> (Scene, Vec<bool>) {
         paper: 1.0,
         textures: crate::textures::Colours::default(),
         inherited: None,
+        forms: None,
+        plan: None,
     };
     for (i, r) in raw.records.iter().enumerate() {
         // a sheet layer is paper, not part of the model; a private layer is Vectorworks' own
@@ -309,6 +311,8 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
             paper: 1.0,
             textures: crate::textures::Colours::default(),
             inherited: None,
+            forms: None,
+            plan: None,
         };
         for &child in &raw.children[i] {
             builder.walk(child, &Affine::IDENTITY, false, (i, 0), 0);
@@ -387,6 +391,9 @@ type Shown = (usize, usize, usize, [f32; 3], [f32; 3], usize);
 
 /// The batch that holds the symbol definitions of a library file.
 const LIBRARY: (usize, u32) = (usize::MAX, 0);
+/// Layer part of the batch key a definition's own form is drawn into (see [`definitions`]),
+/// beside the definition's record number.
+const DEFINITION: usize = usize::MAX - 1;
 
 struct Batch {
     mesh: Mesh,
@@ -416,6 +423,33 @@ struct Builder<'a, 'b> {
     /// The colour of the texture of the plug-in object whose parts are drawn: what a part
     /// without a texture of its own or of its class shows.
     inherited: Option<[u8; 3]>,
+    /// When drawing definitions on their own (see [`definitions`]): the form of each
+    /// definition drawn so far, so a symbol adds that form placed instead of walking its
+    /// definition again. `None` in the scene.
+    forms: Option<Forms>,
+    /// While a plan view is gathered: its shapes. The 2D shapes go here instead of into a
+    /// batch, and 3D objects are left out.
+    plan: Option<Vec<PlanShape>>,
+}
+
+/// The forms of the definitions drawn on their own so far, by definition record.
+#[derive(Default)]
+struct Forms {
+    solid: HashMap<usize, Option<Rc<Mesh>>>,
+    plan: HashMap<usize, Rc<Vec<PlanShape>>>,
+    /// The definitions being drawn, outermost first: a definition placed inside itself adds
+    /// nothing there.
+    chain: Vec<usize>,
+}
+
+/// A 2D shape of a plan view: its points (placed; millimetres while drawn, metres in a
+/// [`DefinitionForm`]), closed or not, its fill and its pen (none: not drawn so).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanShape {
+    pub points: Vec<P3>,
+    pub closed: bool,
+    pub fill: Option<[u8; 3]>,
+    pub pen: Option<[u8; 3]>,
 }
 
 impl Builder<'_, '_> {
@@ -424,6 +458,7 @@ impl Builder<'_, '_> {
         self.batches.entry(key).or_insert_with(|| {
             let layer = match key {
                 LIBRARY => "Symbols".into(),
+                (DEFINITION, _) => String::new(),
                 _ => raw::layer_name(raw.records[key.0].bytes).unwrap_or_else(|| "Layer".into()),
             };
             let layer_name = layer.clone();
@@ -680,6 +715,15 @@ impl Builder<'_, '_> {
         // the colour of its texture (or its class's), as a rendered view shows it, else that of
         // its fill
         let color = self.textures.of_object(raw, r, class).or(self.inherited).or_else(|| shapes::fill_index(r, class).and_then(|k| raw.palette.color(k))).unwrap_or(DEFAULT_COLOR);
+        // a plan view holds the 2D shapes only
+        if self.plan.is_some()
+            && matches!(
+                r.kind(),
+                kind::CSG_SOLID | kind::NURBS_SURFACE | kind::EXTRUDE | kind::SOLID | kind::MULTIPLE_EXTRUDE | kind::SWEEP | kind::POLYGON_3D | kind::NURBS_CURVE | kind::LOCUS_3D | kind::LOCUS | kind::MESH
+            )
+        {
+            return;
+        }
         match r.kind() {
             kind::END | kind::USER_DATA => {}
             // a viewport shows the model on a sheet: what it holds is laid out by it, which is
@@ -834,6 +878,17 @@ impl Builder<'_, '_> {
                 }
                 let z = self.elevation;
                 let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+                if self.plan.is_some() {
+                    let (filled, stroked) = (shapes::filled(r, class), shapes::stroked(r, class));
+                    let points = match shapes::outline(r) {
+                        Some(outline) => Some((outline, filled || shapes::closed(r))),
+                        None => shapes::two_points(r).or_else(|| (r.kind() == kind::ARC).then(|| shapes::arc(r)).flatten()).map(|p| (p, false)),
+                    };
+                    if let Some((points, closed)) = points.filter(|_| filled || stroked) {
+                        self.plan_shape(&points, closed, place, z, filled.then_some(color), stroked.then_some(pen));
+                    }
+                    return;
+                }
                 if let Some(outline) = shapes::outline(r) {
                     let outline = counter_clockwise(outline);
                     // a shape with a fill is a face (with the lines of its hatch), one without
@@ -864,6 +919,10 @@ impl Builder<'_, '_> {
                 if let Some([a, b]) = shapes::line(r) {
                     let z = self.elevation;
                     let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+                    if self.plan.is_some() {
+                        self.plan_shape(&[a, b], false, place, z, None, Some(pen));
+                        return;
+                    }
                     self.pen_line(r, class, key, &[a, b], false, place, z, pen);
                 }
             }
@@ -878,6 +937,20 @@ impl Builder<'_, '_> {
                     return;
                 }
                 let place = instance.placement.then(place);
+                // drawing definitions on their own: the form of the definition, drawn once
+                if self.forms.is_some() {
+                    if self.plan.is_some() {
+                        // (where 2D shapes are left out, so is its plan view)
+                        if !nested {
+                            let view = self.definition_plan(definition);
+                            let out = self.plan.as_mut().expect("gathering a plan view");
+                            out.extend(view.iter().map(|s| PlanShape { points: s.points.iter().map(|&p| place.apply(p)).collect(), ..s.clone() }));
+                        }
+                    } else if let Some(form) = self.definition_solid(definition) {
+                        self.add_form(key, &form, &place);
+                    }
+                    return;
+                }
                 let before = self.form(key);
                 for &c in &raw.children[definition] {
                     self.walk(c, &place, true, key, depth + 1);
@@ -926,6 +999,103 @@ impl Builder<'_, '_> {
                 self.inherited = outer;
             }
         }
+    }
+
+    /// Adds a shape of a plan view: `points` in the coordinates of its object, at height `z`,
+    /// placed by `place`.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_shape(&mut self, points: &[P2], closed: bool, place: &Affine, z: f64, fill: Option<[u8; 3]>, pen: Option<[u8; 3]>) {
+        if points.len() < 2 || points.iter().flatten().any(|c| !c.is_finite()) {
+            return;
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            plan.push(PlanShape { points: points.iter().map(|p| place.apply([p[0], p[1], z])).collect(), closed, fill, pen });
+        }
+    }
+
+    /// Adds `form` (a definition's own triangles, metres) placed by `place` to batch `key`.
+    fn add_form(&mut self, key: (usize, u32), form: &Mesh, place: &Affine) {
+        let flip = place.mirrors();
+        let mesh = &mut self.batch(key).mesh;
+        let base = (mesh.positions.len() / 3) as u32;
+        let count = form.positions.len() / 3;
+        for p in form.positions.as_chunks::<3>().0 {
+            let q = place.apply(p.map(|c| f64::from(c) / SCALE));
+            mesh.positions.extend(q.map(|c| (c * SCALE) as f32));
+        }
+        for n in form.normals.as_chunks::<3>().0 {
+            let n = place.direction(n.map(f64::from));
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12) * if flip { -1.0 } else { 1.0 };
+            mesh.normals.extend(n.map(|c| (c / len) as f32));
+        }
+        if let Some(colors) = mesh.colors.as_mut() {
+            match &form.colors {
+                Some(c) if c.len() == count => colors.extend_from_slice(c),
+                _ => colors.extend(std::iter::repeat_n([DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 255], count)),
+            }
+        }
+        for t in form.indices.as_chunks::<3>().0 {
+            let t = if flip { [t[0], t[2], t[1]] } else { *t };
+            mesh.indices.extend(t.map(|k| base + k));
+        }
+    }
+
+    /// The 3D form of definition `d` in its own coordinates (its triangles; its 2D shapes are
+    /// its plan view), drawn the first time it is asked for. `None` when it has no triangles,
+    /// or while it is being drawn (a definition placed inside itself).
+    fn definition_solid(&mut self, d: usize) -> Option<Rc<Mesh>> {
+        let forms = self.forms.as_mut()?;
+        if let Some(form) = forms.solid.get(&d) {
+            return form.clone();
+        }
+        if forms.chain.contains(&d) || forms.chain.len() >= MAX_DEPTH {
+            return None;
+        }
+        forms.chain.push(d);
+        let key = (DEFINITION, d as u32);
+        let (redraw, inherited, elevation) = (std::mem::replace(&mut self.redraw, false), self.inherited.take(), std::mem::replace(&mut self.elevation, 0.0));
+        let raw = self.raw;
+        for &c in &raw.children[d] {
+            self.walk(c, &Affine::IDENTITY, true, key, 1);
+        }
+        (self.redraw, self.inherited, self.elevation) = (redraw, inherited, elevation);
+        let form = self.batches.remove(&key).map(|b| b.mesh).filter(|m| !m.indices.is_empty()).map(Rc::new);
+        let forms = self.forms.as_mut().expect("drawing definitions");
+        forms.chain.pop();
+        forms.solid.insert(d, form.clone());
+        form
+    }
+
+    /// The plan view of definition `d` in its own coordinates: its 2D shapes and those of
+    /// what it holds, drawn the first time it is asked for. Empty while it is being drawn.
+    fn definition_plan(&mut self, d: usize) -> Rc<Vec<PlanShape>> {
+        let Some(forms) = self.forms.as_mut() else {
+            return Rc::default();
+        };
+        if let Some(plan) = forms.plan.get(&d) {
+            return plan.clone();
+        }
+        // (the chain holds the definitions of a plan view as their complement, apart from
+        // those of a 3D form)
+        let mark = !d;
+        if forms.chain.contains(&mark) || forms.chain.len() >= MAX_DEPTH {
+            return Rc::default();
+        }
+        forms.chain.push(mark);
+        let key = (DEFINITION, d as u32);
+        let outer = self.plan.replace(Vec::new());
+        let (redraw, inherited, elevation) = (std::mem::replace(&mut self.redraw, false), self.inherited.take(), std::mem::replace(&mut self.elevation, 0.0));
+        let raw = self.raw;
+        for &c in &raw.children[d] {
+            self.walk(c, &Affine::IDENTITY, false, key, 1);
+        }
+        (self.redraw, self.inherited, self.elevation) = (redraw, inherited, elevation);
+        let plan = Rc::new(std::mem::replace(&mut self.plan, outer).unwrap_or_default());
+        self.batches.remove(&key);
+        let forms = self.forms.as_mut().expect("drawing definitions");
+        forms.chain.pop();
+        forms.plan.insert(d, plan.clone());
+        plan
     }
 
     /// Draws the cached solid body of object `i` (its child of type 114). With `approximate`
@@ -1073,6 +1243,135 @@ impl Builder<'_, '_> {
             mesh.indices.extend(t.map(|k| base + k as u32));
         }
     }
+}
+
+/// A symbol definition drawn on its own, in its own coordinates (metres, Z up): what a placed
+/// symbol of it shows, to be placed once per symbol by whoever reads it.
+#[derive(Clone, Debug, Default)]
+pub struct DefinitionForm {
+    /// The definition's record.
+    pub record: usize,
+    /// Its name, as placed symbols name it.
+    pub name: String,
+    /// Its triangles: points (x, y, z, metres) shared by the triangles of `indices`, with the
+    /// colour most of its surface has. What it holds is part of it, placed symbols included.
+    pub positions: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub color: [u8; 3],
+    /// Its plan view: its 2D shapes, in metres (z left out: it lies on the plan).
+    pub plan: Vec<PlanShape>,
+}
+
+/// The symbol definitions placed in the model: those of the symbols on a design layer (in a
+/// group or not) and of those a plug-in object holds (the instrument of a Lighting Device).
+/// A symbol inside a definition is part of that definition's form. In record order.
+pub fn placed_definitions(raw: &Raw) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for (i, r) in raw.records.iter().enumerate() {
+        if r.kind() != kind::SYMBOL {
+            continue;
+        }
+        // the nearest definition, plug-in object or layer around it
+        let mut up = raw.parents[i];
+        let mut steps = 0;
+        while let Some(p) = up {
+            if matches!(raw.records[p].kind(), kind::SYMBOL_DEFINITION | kind::PLUG_IN_OBJECT | kind::LAYER) || steps > 64 {
+                break;
+            }
+            up = raw.parents[p];
+            steps += 1;
+        }
+        if up.is_some_and(|p| raw.records[p].kind() == kind::SYMBOL_DEFINITION) {
+            continue;
+        }
+        let Some(&d) = shapes::instance(r).and_then(|s| raw.by_ref.get(&s.definition)) else {
+            continue;
+        };
+        if raw.records[d].kind() == kind::SYMBOL_DEFINITION {
+            out.push(d);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Draws each of `wanted` (symbol definition records) on its own: its 3D form and its plan
+/// view. A definition placed inside another is drawn once and its form placed where it is
+/// used; one placed inside itself adds nothing there. Definitions with neither triangles nor
+/// a plan view are left out.
+pub fn definitions(raw: &Raw, wanted: &[usize]) -> Vec<DefinitionForm> {
+    let mut builder = Builder {
+        raw,
+        batches: BTreeMap::new(),
+        elevation: 0.0,
+        bodies: HashMap::new(),
+        drawn: Vec::new(),
+        redraw: false,
+        paper: 1.0,
+        textures: crate::textures::Colours::default(),
+        inherited: None,
+        forms: Some(Forms::default()),
+        plan: None,
+    };
+    let mut out = Vec::new();
+    for &d in wanted {
+        if raw.records.get(d).is_none_or(|r| r.kind() != kind::SYMBOL_DEFINITION) {
+            continue;
+        }
+        let solid = builder.definition_solid(d);
+        let plan = builder.definition_plan(d);
+        let (positions, indices, color) = solid.as_deref().map(welded).unwrap_or_default();
+        if indices.is_empty() && plan.is_empty() {
+            continue;
+        }
+        let plan = plan.iter().map(|s| PlanShape { points: s.points.iter().map(|p| p.map(|c| c * SCALE)).collect(), ..s.clone() }).collect();
+        let name = raw.names.get(&raw.records[d].ref_id()).cloned().or_else(|| raw.name(d).map(str::to_string)).unwrap_or_default();
+        out.push(DefinitionForm { record: d, name, positions, indices, color, plan });
+    }
+    out
+}
+
+/// The triangles of `mesh` on shared points (points equal to the bit merged, those of no
+/// triangle and triangles of no area left out), and the colour most of its points have.
+fn welded(mesh: &Mesh) -> (Vec<f32>, Vec<u32>, [u8; 3]) {
+    let source = mesh.positions.as_chunks::<3>().0;
+    let mut at: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut votes: HashMap<[u8; 3], usize> = HashMap::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let Some(corners) = t.iter().map(|&k| source.get(k as usize)).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        if corners.iter().flatten().any(|c| !c.is_finite()) {
+            continue;
+        }
+        let ids: Vec<u32> = corners
+            .iter()
+            .map(|p| {
+                // (-0.0 and 0.0 are one point)
+                let bits = p.map(|c| if c == 0.0 { 0 } else { c.to_bits() });
+                *at.entry(bits).or_insert_with(|| {
+                    positions.extend_from_slice(*p);
+                    (positions.len() / 3 - 1) as u32
+                })
+            })
+            .collect();
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+            continue;
+        }
+        indices.extend_from_slice(&ids);
+        if let Some(colors) = &mesh.colors {
+            for &k in t {
+                if let Some(c) = colors.get(k as usize) {
+                    *votes.entry([c[0], c[1], c[2]]).or_default() += 1;
+                }
+            }
+        }
+    }
+    let color = votes.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(DEFAULT_COLOR, |(c, _)| c);
+    (positions, indices, color)
 }
 
 /// True when two rings are the same points, to a thousandth of their size.
@@ -1603,5 +1902,92 @@ pub(crate) mod tests {
         assert_eq!(&scene.meshes[0].normals[..3], &[0.0, 0.0, 1.0]);
         // on the elevation of its layer
         assert_eq!(scene.meshes[0].positions[2], 3.0);
+    }
+
+    /// A symbol of the definition numbered `definition` under the parent at `parent`, turned 90
+    /// degrees and put at (3000, 1000), followed by its end under `own`.
+    fn symbol_of(definition: u32, parent: u64, own: u64) -> Vec<Vec<u8>> {
+        let mut symbol = record(kind::SYMBOL, 280, &[(0x9e, 1.0), (0xae, -1.0), (0xd6, 1.0), (0xde, 3000.0), (0xe6, 1000.0), (0x100, 1.0), (0x108, 1.0), (0x110, 1.0)]);
+        symbol[0x8e..0x92].copy_from_slice(&definition.to_le_bytes());
+        vec![tagged(symbol, parent, 0, 0), tagged(record(kind::END, 88, &[]), own, 0, 0)]
+    }
+
+    #[test]
+    fn a_placed_definition_is_drawn_on_its_own_in_its_own_coordinates() {
+        let mut records = vec![tagged(names(&[(30, "Blok")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(layer("Ontwerplaag-1", 0.0), 1, 1, 0));
+        records.extend(symbol_of(30, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        assert_eq!(placed_definitions(&raw), vec![1]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 1);
+        let f = &forms[0];
+        assert_eq!((f.record, f.name.as_str()), (1, "Blok"));
+        // the box where the definition has it, not where the symbol puts it; its eight corners
+        // shared by its twelve triangles
+        assert_eq!(f.indices.len() / 3, 12);
+        assert_eq!(f.positions.len() / 3, 8);
+        let m = Mesh { positions: f.positions.clone(), ..Mesh::default() };
+        assert_eq!(bounds(&m), ([0.0, 0.0, 0.0], [1.0, 0.5, 3.0]));
+        // (its profile is part of the extrude, not a plan view)
+        assert!(f.plan.is_empty());
+    }
+
+    #[test]
+    fn definitions_inside_definitions_are_drawn_once_and_never_inside_themselves() {
+        // "Blok" holds the box and a symbol of itself; "Twee" holds two symbols of "Blok"
+        let mut records = vec![tagged(names(&[(30, "Blok"), (31, "Twee")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend(box_records(9, 10));
+        records.extend(symbol_of(30, 9, 21));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        records.extend(symbol_of(30, 11, 22));
+        records.extend(symbol_of(30, 11, 23));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let blok = raw.by_ref[&30];
+        let twee = raw.by_ref[&31];
+        // only "Twee" is placed in the model; "Blok" is part of it
+        assert_eq!(placed_definitions(&raw), vec![twee]);
+        let forms = definitions(&raw, &[blok, twee]);
+        assert_eq!(forms.len(), 2);
+        assert_eq!((forms[0].name.as_str(), forms[0].indices.len() / 3), ("Blok", 12));
+        assert_eq!((forms[1].name.as_str(), forms[1].indices.len() / 3), ("Twee", 24));
+        // a box turned 90 degrees and put at (3000, 1000): x from 2.5 to 3, y from 1 to 2
+        let m = Mesh { positions: forms[1].positions.clone(), ..Mesh::default() };
+        assert_eq!(bounds(&m), ([2.5, 1.0, 0.0], [3.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn the_plan_view_of_a_definition_holds_its_2d_shapes() {
+        let line = pen(record(kind::LINE, 140, &[(0x80, 1000.0)]));
+        let rect = pen(record(kind::RECTANGLE, 188, &[(0xa4, 1.0), (0xac, 1000.0), (0xb4, 500.0)]));
+        let mut records = vec![tagged(names(&[(30, "Plat")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend([tagged(line, 9, 0, 0), tagged(rect, 9, 0, 0), tagged(record(kind::END, 88, &[]), 9, 0, 0)]);
+        records.push(tagged(layer("L", 2000.0), 1, 1, 0));
+        records.extend(symbol_of(30, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 1);
+        let f = &forms[0];
+        // no triangles, two shapes with a pen and no fill, in metres, flat (not at the height
+        // of the layer the symbol is on)
+        assert!(f.indices.is_empty());
+        assert_eq!(f.plan.len(), 2);
+        let near = |a: &[P3], b: &[P3]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-9));
+        assert!(near(&f.plan[0].points, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]), "{:?}", f.plan[0].points);
+        assert!(!f.plan[0].closed);
+        assert!(f.plan[1].closed);
+        assert!(f.plan.iter().all(|s| s.pen.is_some() && s.fill.is_none()));
+        let xs: Vec<f64> = f.plan[1].points.iter().map(|p| p[0]).collect();
+        assert!((xs.iter().copied().fold(f64::MIN, f64::max) - 1.0).abs() < 1e-9, "{xs:?}");
+        assert!(f.plan[1].points.iter().all(|p| p[2] == 0.0));
     }
 }
