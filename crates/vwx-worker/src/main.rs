@@ -2,12 +2,13 @@
 //! standard output for a host application that runs it as a separate process:
 //!
 //! ```text
-//! {"format": "vwx-entities", "version": 3,
+//! {"format": "vwx-entities", "version": 4,
 //!  "info": {...}, "settings": {...}, "layers": [...], "classes": [...],
 //!  "entities": [...], "definitions": [...], "sheets": [...]}
 //! ```
 //!
-//! `entities` is [`vwx_read::entities`]; `info` to `classes` are the document of
+//! `entities` is [`vwx_read::entities`] (since version 4 with the `geometry` of loose shapes
+//! and the `path` of pipes and soft goods); `info` to `classes` are the document of
 //! [`vwx_read::open`] without its object list; `sheets` the sheet layers
 //! (since version 3, see [`sheets`]), with `sheets_failed` true when reading them failed and
 //! the model was read without them. Lengths are metres.
@@ -39,7 +40,7 @@ use serde_json::{json, Value};
 use vwx_model::{Cell, Sheet, Worksheet};
 
 /// Version of the output; raised when a field changes meaning or goes away.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// At most this many rows and columns of a placed worksheet are written.
 const MAX_GRID_ROWS: u32 = 2000;
