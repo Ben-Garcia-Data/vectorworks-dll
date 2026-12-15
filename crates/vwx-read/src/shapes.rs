@@ -149,14 +149,14 @@ fn viewport_layout(r: &Record) -> &'static ViewportLayout {
         let (layers, classes) = (le::u16(r.bytes, l.counts), le::u16(r.bytes, l.counts + 2));
         layers.zip(classes).is_some_and(|(a, b)| l.counts + 4 + 8 * (a as usize + b as usize) == r.bytes.len())
     };
-    let square = |l: &&ViewportLayout| placement(r, l.axes).is_some_and(|p| view_axes(&p).is_some());
+    let square = |l: &&ViewportLayout| placement(r, l.axes).is_some_and(|p| axes_of(&p).is_some());
     let mut ending = VIEWPORT_LAYOUTS.iter().filter(ends_at);
     ending.clone().find(square).or_else(|| ending.next()).unwrap_or(&VIEWPORT_LAYOUTS[0])
 }
 
 /// The axes of a view from the rows of its matrix: its columns (what right, up and towards the
 /// eye are in the model), when they are of length 1 and square to each other.
-fn view_axes(p: &Affine) -> Option<[P3; 3]> {
+fn axes_of(p: &Affine) -> Option<[P3; 3]> {
     let m = p.rows;
     let axes = [0, 1, 2].map(|k| [m[0][k], m[1][k], m[2][k]]);
     let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -187,7 +187,7 @@ pub fn viewport(r: &Record) -> Option<Viewport> {
     }
     let scale = real(r, l.scale).filter(|s| *s > 0.0).unwrap_or(1.0);
     let at = xyz(r, l.origin)?;
-    let axes = view_axes(&placement(r, l.axes)?)?;
+    let axes = axes_of(&placement(r, l.axes)?)?;
     let (layer_count, class_count) = (le::u16(r.bytes, l.counts).unwrap_or(0) as usize, le::u16(r.bytes, l.counts + 2).unwrap_or(0) as usize);
     let entry = |k: usize| Some((le::u32(r.bytes, l.counts + 4 + 8 * k)?, le::u16(r.bytes, l.counts + 8 + 8 * k)? as i16));
     let layers: Vec<(u32, i16)> = (0..layer_count).map_while(entry).collect();
@@ -924,7 +924,7 @@ pub(crate) mod tests {
     fn viewport_of_2024_and_2021_as_the_controlled_pair() {
         // the same viewport saved by 2024 (946 bytes) and by 2021 (942 bytes): the box, the
         // placement, the axes and the scale at the same places, the list 4 bytes earlier
-        let reals = [(0x68, 22.2), (0x70, -58.0), (0x78, -51.025), (0x80, 22.2), (0x238, 1.0), (0x250, 1.0), (0x268, 1.0), (0x2cc, 50.0)];
+        let reals = [(0x68, 22.2), (0x70, -58.0), (0x78, -51.025), (0x80, 22.2), (0x238, 1.0), (0x258, 1.0), (0x278, 1.0), (0x2cc, 50.0)];
         for (len, counts) in [(946, 0x33e), (942, 0x33a)] {
             let mut bytes = record(kind::VIEWPORT, len, &reals);
             // five layers and nine classes
