@@ -1420,10 +1420,63 @@ fn is_lighting_device(raw: &Raw, i: usize) -> bool {
 }
 
 /// Whether record `i` is a piece of rigging the importer builds itself: a truss piece, a
-/// lighting pipe or soft goods (plug-in objects of those names).
+/// lighting pipe or soft goods (plug-in objects of those names) that it takes. One it refuses
+/// (a corner, a piece without a length, a pipe with neither a path nor a length) stays in the
+/// form, or it would show nowhere.
 fn is_rig_member(raw: &Raw, i: usize) -> bool {
-    raw.records[i].kind() == kind::PLUG_IN_OBJECT
-        && matches!(crate::records::plug_in(raw, i).map(String::as_str), Some("TrussItem" | "Straight Truss" | "Lighting Pipe" | "Soft Goods"))
+    if raw.records[i].kind() != kind::PLUG_IN_OBJECT {
+        return false;
+    }
+    let Some(plugin) = crate::records::plug_in(raw, i) else { return false };
+    if !matches!(plugin.as_str(), "TrussItem" | "Straight Truss" | "Lighting Pipe" | "Soft Goods") {
+        return false;
+    }
+    let has_path = matches!(plugin.as_str(), "Lighting Pipe" | "Soft Goods") && crate::entities::path(raw, i).is_some();
+    importer_takes_rig(plugin, &crate::records::of_object(raw, i), has_path)
+}
+
+/// Whether the importer makes a member of a rig plug-in `plugin` with these records (format
+/// name, values) and, for a pipe or soft goods, a path of its own: a straight or circle truss
+/// piece with a length (a circle also with its arc), a Straight Truss with a length, a pipe or
+/// soft goods with a path or a length to run along.
+fn importer_takes_rig(plugin: &str, records: &[(String, Vec<(String, crate::records::Value)>)], has_path: bool) -> bool {
+    let field = |format: &str, name: &str| records.iter().find(|r| r.0 == format).and_then(|r| r.1.iter().find(|v| v.0 == name)).map(|v| &v.1);
+    let positive = |format: &str, name: &str| field(format, name).and_then(leading_number).is_some_and(|n| n > 0.0);
+    let rig_length = positive("Rigging Object Info", "Length");
+    match plugin {
+        "TrussItem" => {
+            let item_type = match field("TrussItem", "ItemType") {
+                Some(crate::records::Value::Text(t)) => t.trim().to_lowercase(),
+                _ => String::new(),
+            };
+            let length = positive("TrussItem", "Length") || rig_length;
+            match item_type.as_str() {
+                "" | "line" => length,
+                "circle" => positive("TrussItem", "Arc") && (length || positive("TrussItem", "Diameter")),
+                _ => false,
+            }
+        }
+        "Straight Truss" => positive("Straight Truss", "LineLength") || rig_length,
+        "Lighting Pipe" => has_path || positive("Lighting Pipe", "TotalLength") || rig_length,
+        "Soft Goods" => has_path || positive("Soft Goods", "TTLSGLngthNum") || positive("Soft Goods", "AdjustableLength"),
+        _ => false,
+    }
+}
+
+/// The number a record value holds: a number, or the number a text starts with ("3.5m").
+fn leading_number(v: &crate::records::Value) -> Option<f64> {
+    use crate::records::Value;
+    let n = match v {
+        Value::Integer(n) => *n as f64,
+        Value::Number(n) => *n,
+        Value::Text(t) => {
+            let t = t.trim();
+            let end = t.char_indices().find(|&(k, c)| !(c.is_ascii_digit() || c == '.' || ((c == '-' || c == '+') && k == 0))).map_or(t.len(), |(k, _)| k);
+            t[..end].parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    n.is_finite().then_some(n)
 }
 
 /// The symbol definitions placed in the model, in record order:
@@ -1725,6 +1778,31 @@ pub(crate) mod tests {
             }
         }
         (lo, hi)
+    }
+
+    #[test]
+    fn rig_members_left_out_only_where_the_importer_takes_them() {
+        use crate::records::Value;
+        let rec = |format: &str, fields: &[(&str, Value)]| (format.to_string(), fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>());
+        let text = |t: &str| Value::Text(t.into());
+        // straight and circle pieces with a length: taken
+        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Line")), ("Length", text("3m"))])], false));
+        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("Length", Value::Number(2000.0))])], false));
+        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Circle")), ("Arc", Value::Number(90.0)), ("Diameter", Value::Number(4000.0))])], false));
+        // a length from the rigging record will do
+        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("line"))]), rec("Rigging Object Info", &[("Length", text("2.5"))])], false));
+        // corners, other pieces, no length: kept in the form
+        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Corner")), ("Length", Value::Number(500.0))])], false));
+        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Line")), ("Length", Value::Number(0.0))])], false));
+        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Circle")), ("Diameter", Value::Number(4000.0))])], false));
+        assert!(importer_takes_rig("Straight Truss", &[rec("Straight Truss", &[("LineLength", Value::Number(3000.0))])], false));
+        assert!(!importer_takes_rig("Straight Truss", &[], false));
+        // pipes and soft goods: a path, or a length to run along
+        assert!(importer_takes_rig("Lighting Pipe", &[], true));
+        assert!(importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", text("6000mm"))])], false));
+        assert!(!importer_takes_rig("Lighting Pipe", &[], false));
+        assert!(importer_takes_rig("Soft Goods", &[], true));
+        assert!(!importer_takes_rig("Soft Goods", &[rec("Soft Goods", &[("TTLSGLngthNum", Value::Number(0.0))])], false));
     }
 
     #[test]
