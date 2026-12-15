@@ -843,6 +843,11 @@ impl Builder<'_, '_> {
         if self.forms.is_some() && is_lighting_device(raw, i) {
             return;
         }
+        // nor its truss, lighting pipes and soft goods: the importer makes each one a member
+        // of its own (drawing them here as well would show them twice)
+        if self.forms.is_some() && is_rig_member(raw, i) {
+            return;
+        }
         // a plan view holds the 2D shapes only
         if self.plan.is_some()
             && matches!(
@@ -1394,6 +1399,13 @@ pub struct DefinitionForm {
 /// Whether record `i` is a Lighting Device (a plug-in object of that name).
 fn is_lighting_device(raw: &Raw, i: usize) -> bool {
     raw.records[i].kind() == kind::PLUG_IN_OBJECT && crate::records::plug_in(raw, i).map(String::as_str) == Some("Lighting Device")
+}
+
+/// Whether record `i` is a piece of rigging the importer builds itself: a truss piece, a
+/// lighting pipe or soft goods (plug-in objects of those names).
+fn is_rig_member(raw: &Raw, i: usize) -> bool {
+    raw.records[i].kind() == kind::PLUG_IN_OBJECT
+        && matches!(crate::records::plug_in(raw, i).map(String::as_str), Some("TrussItem" | "Straight Truss" | "Lighting Pipe" | "Soft Goods"))
 }
 
 /// The symbol definitions placed in the model, in record order:
