@@ -52,6 +52,11 @@ fn answer(file: &VwxDocument, request: &str) -> Result<Value, String> {
         })),
         "probe" => to(serde_json::to_value(vwx_core::Probe::of(&file.data))),
         "document" => to(serde_json::to_value(doc()?)),
+        "entities" => {
+            let plugin = req.get("plugin").and_then(Value::as_str);
+            let all = vwx_read::entities(&file.data).map_err(|e| e.to_string())?;
+            Ok(Value::Array(all.into_iter().filter(|e| plugin.is_none_or(|p| e["plugin"] == p)).collect()))
+        }
         "objects" => {
             let kind = req.get("kind").and_then(Value::as_str);
             let limit = req.get("limit").and_then(Value::as_u64).map_or(usize::MAX, |n| n as usize);

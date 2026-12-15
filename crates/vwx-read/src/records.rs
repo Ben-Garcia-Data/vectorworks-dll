@@ -62,6 +62,8 @@ impl Kind {
 pub struct Field {
     pub name: String,
     pub kind: Kind,
+    /// The number of its kind as the format keeps it.
+    pub number: u16,
     /// Where its value is in the fixed part of a record.
     pub offset: usize,
     /// The style of the field: the high half of the `u32` after its offset (how a number is
@@ -98,6 +100,7 @@ pub fn format(r: &Record) -> Option<Vec<Field>> {
             name: utf16(&name[..end]),
             style: le::u16(r.bytes, at + 6)?,
             kind: Kind::of(le::u16(r.bytes, at)?, le::u16(r.bytes, at + 6)?),
+            number: le::u16(r.bytes, at)?,
             offset: le::u16(r.bytes, at + 2)? as usize,
         });
     }
@@ -249,7 +252,7 @@ pub(crate) mod tests {
     fn record_of_sample_90() {
         let format_bytes = format_record(&[("Naam", 4, 0)]);
         let fields = format(&Record { offset: 0, bytes: &format_bytes }).unwrap();
-        assert_eq!(fields, [Field { name: "Naam".into(), kind: Kind::Text, offset: 0, style: 0 }]);
+        assert_eq!(fields, [Field { name: "Naam".into(), kind: Kind::Text, number: 4, offset: 0, style: 0 }]);
         let record_bytes = sample_90();
         assert_eq!(record_bytes.len(), 107);
         let r = Record { offset: 0, bytes: &record_bytes };

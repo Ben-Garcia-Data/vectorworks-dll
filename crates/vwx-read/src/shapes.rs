@@ -49,6 +49,15 @@ impl Affine {
         Affine { rows: self.rows.map(|r| outer.linear(r)), offset: outer.apply(self.offset) }
     }
 
+    /// True when the matrix is a rotation, possibly mirrored: rows of unit length at right
+    /// angles (what an unscaled placement holds; bytes at the wrong place almost never are).
+    pub fn is_rotation(&self) -> bool {
+        let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let [a, b, c] = self.rows;
+        let near = |v: f64, w: f64| (v - w).abs() < 1e-6;
+        near(dot(a, a), 1.0) && near(dot(b, b), 1.0) && near(dot(c, c), 1.0) && near(dot(a, b), 0.0) && near(dot(a, c), 0.0) && near(dot(b, c), 0.0)
+    }
+
     /// True when the placement mirrors (turns a counter-clockwise outline clockwise).
     pub fn mirrors(&self) -> bool {
         let [a, b, c] = self.rows;
@@ -79,8 +88,12 @@ fn placement(r: &Record, at: usize) -> Option<Affine> {
 /// is drawn in its own coordinates, placed by the matrix at 0xf0 and the offset at 0x138. (Of
 /// the 40 such objects with extrudes in `Residential New Construction.sta` the extrudes of 38
 /// lie inside the box of their object once placed so, and those of 9 without.)
+///
+/// Files saved by Vectorworks 2020 and 2021 (plug-in records of 356 and 360 bytes) keep the
+/// same placement 4 bytes earlier, at 0xec and 0x134: the place whose matrix is a rotation is
+/// taken.
 pub fn plug_in_placement(r: &Record) -> Option<Affine> {
-    placement(r, 0xf0)
+    [0xf0, 0xec].into_iter().filter_map(|at| placement(r, at)).find(Affine::is_rotation).or_else(|| placement(r, 0xf0))
 }
 
 /// A viewport (type 122) as it lies on its sheet layer.
@@ -364,11 +377,15 @@ pub struct Instance {
     pub placement: Affine,
 }
 
+///
+/// Files saved by Vectorworks 2020 (symbol records of 276 bytes) keep the placement 4 bytes
+/// earlier: the place whose matrix is a rotation is taken.
 pub fn instance(r: &Record) -> Option<Instance> {
-    let mut placement = placement(r, 0x96)?;
+    let at = [0x96, 0x92].into_iter().find(|&at| placement(r, at).is_some_and(|p| p.is_rotation())).unwrap_or(0x96);
+    let mut placement = placement(r, at)?;
     for (k, row) in placement.rows.iter_mut().enumerate() {
         // a scale of 0 is "not scaled" in files that do not use the field
-        let s = real(r, 0x100 + 8 * k).filter(|s| *s != 0.0).unwrap_or(1.0);
+        let s = real(r, at + 0x6a + 8 * k).filter(|s| *s != 0.0).unwrap_or(1.0);
         *row = row.map(|c| c * s);
     }
     Some(Instance { definition: le::u32(r.bytes, 0x8e)?, placement })

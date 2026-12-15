@@ -20,6 +20,7 @@
 pub mod coverage;
 pub mod dmdt;
 pub mod docinfo;
+pub mod entities;
 pub mod kinds;
 pub mod mesh;
 pub mod objects;
@@ -114,6 +115,14 @@ pub fn open(data: &[u8]) -> Result<Document> {
     doc.settings = docinfo::settings(&unpacked, &raw);
     link_layers(&mut doc.layers, &doc.settings.stories);
     Ok(doc)
+}
+
+/// Every plug-in object, symbol instance and group with its placement, symbol and records
+/// (see [`entities`]), drawn or not.
+pub fn entities(data: &[u8]) -> Result<Vec<serde_json::Value>> {
+    let unpacked = unpack(data)?;
+    let raw = Raw::new(&unpacked)?;
+    Ok(entities::entities(&raw))
 }
 
 /// Gives each layer the story it belongs to: the story that has a level on it.

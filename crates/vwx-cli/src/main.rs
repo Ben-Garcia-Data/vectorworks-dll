@@ -154,6 +154,10 @@ fn run(args: &[String]) -> Result<Option<Value>, String> {
             let data = read(file()?)?;
             to(serde_json::to_value(vwx_read::open(&data).map(|d| d.info).unwrap_or_else(|_| vwx_read::info(&data))))
         }
+        "entities" => {
+            let path = file()?;
+            to(Ok(Value::Array(vwx_read::entities(&read(path)?).map_err(|e| format!("{path}: {e}"))?)))
+        }
         "document" => {
             let path = file()?;
             let doc = vwx_read::open(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
