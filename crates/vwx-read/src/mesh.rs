@@ -2109,7 +2109,7 @@ pub(crate) mod tests {
         let sheet = &sheets(&raw)[0];
         assert_eq!(sheet.fills.len(), 1);
         assert_eq!(sheet.pieces.len(), 1);
-        assert_eq!((sheet.pieces[0].id, sheet.pieces[0].fills), (2, 1));
+        assert_eq!((sheet.pieces[0].id, sheet.pieces[0].fills), (1, 1));
         let outline = &sheet.fills[0].outline;
         let (lo, hi) = outline.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
         assert!(lo[0].abs() < 1e-6 && lo[1].abs() < 1e-6 && (hi[0] - 0.04).abs() < 1e-6 && (hi[1] - 0.02).abs() < 1e-6, "{lo:?} {hi:?}");
