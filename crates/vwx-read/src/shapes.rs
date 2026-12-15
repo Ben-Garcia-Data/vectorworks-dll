@@ -214,7 +214,7 @@ pub fn line(r: &Record) -> Option<[P2; 2]> {
 
 /// The corners of a rectangle or the frame of an oval (types 3 and 4): origin (y, x) at 0x8c,
 /// direction (y, x) at 0x9c, width along the direction at 0xac, height to its left at 0xb4.
-fn frame(r: &Record) -> Option<(P2, P2, f64, f64)> {
+pub fn frame(r: &Record) -> Option<(P2, P2, f64, f64)> {
     Some((yx(r, 0x8c)?, yx(r, 0x9c)?, real(r, 0xac)?, real(r, 0xb4)?))
 }
 
@@ -751,6 +751,23 @@ pub fn arc(r: &Record) -> Option<Vec<P2>> {
     )
 }
 
+/// An arc (type 6) as a circle and a part of it: its centre, its radius, the angle it starts at
+/// and its sweep, counter-clockwise from the x axis in degrees (a full circle sweeps 360). The
+/// stored angles run from 90 - (a + sweep) to 90 - a (see [`arc`]); a negative sweep is the
+/// same arc walked the other way.
+pub fn arc_circle(r: &Record) -> Option<(P2, f64, f64, f64)> {
+    let (start, centre, a, sweep) = (yx(r, 0x90)?, yx(r, 0xb0)?, real(r, 0xc0)?, real(r, 0xc8)?);
+    let radius = (start[0] - centre[0]).hypot(start[1] - centre[1]);
+    if radius <= 0.0 || sweep == 0.0 {
+        return None;
+    }
+    if sweep.abs() >= 360.0 {
+        return Some((centre, radius, 0.0, 360.0));
+    }
+    let (from, to) = (90.0 - (a + sweep), 90.0 - a);
+    Some((centre, radius, from.min(to).rem_euclid(360.0), sweep.abs()))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -814,6 +831,19 @@ pub(crate) mod tests {
         assert!(!filled(&rec(&rect), None));
         rect[0x64] = 1;
         assert!(filled(&rec(&rect), None));
+    }
+
+    #[test]
+    fn arc_circle_as_sample_16() {
+        // a quarter about the origin with radius 1000: from 0 to 90 degrees
+        let (c, r, start, sweep) = arc_circle(&rec(&record(kind::ARC, 210, &[(0x98, 1000.0), (0xc8, 90.0)]))).unwrap();
+        assert!(c[0].abs() < 1e-9 && c[1].abs() < 1e-9 && (r - 1000.0).abs() < 1e-9 && start.abs() < 1e-9 && (sweep - 90.0).abs() < 1e-9);
+        // the same quarter walked the other way
+        let (_, _, start, sweep) = arc_circle(&rec(&record(kind::ARC, 210, &[(0x98, 1000.0), (0xc0, 90.0), (0xc8, -90.0)]))).unwrap();
+        assert!(start.abs() < 1e-9 && (sweep - 90.0).abs() < 1e-9, "{start} {sweep}");
+        // a full circle
+        let (_, _, _, sweep) = arc_circle(&rec(&record(kind::ARC, 210, &[(0x98, 1000.0), (0xc8, 360.0)]))).unwrap();
+        assert_eq!(sweep, 360.0);
     }
 
     #[test]

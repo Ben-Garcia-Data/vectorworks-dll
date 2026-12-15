@@ -2,7 +2,7 @@
 //! standard output for a host application that runs it as a separate process:
 //!
 //! ```text
-//! {"format": "vwx-entities", "version": 1,
+//! {"format": "vwx-entities", "version": 4,
 //!  "info": {...}, "settings": {...}, "layers": [...], "classes": [...],
 //!  "entities": [...]}
 //! ```
@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 
 /// Version of the output; raised when a field changes meaning or goes away.
-const VERSION: u32 = 1;
+const VERSION: u32 = 4;
 
 fn output(path: &str) -> Result<Value, String> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
