@@ -326,6 +326,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vwx-worker"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "vwx-model",
+ "vwx-read",
+]
+
+[[package]]
 name = "vwx-xt"
 version = "0.1.0"
 dependencies = [

@@ -125,6 +125,18 @@ pub fn entities(data: &[u8]) -> Result<Vec<serde_json::Value>> {
     Ok(entities::entities(&raw))
 }
 
+/// Reads a document and its entities from one unpacking of the file: [`open`] and
+/// [`entities`] together, for an importer that needs both.
+pub fn open_with_entities(data: &[u8]) -> Result<(Document, Vec<serde_json::Value>)> {
+    let unpacked = unpack(data)?;
+    let raw = Raw::new(&unpacked)?;
+    let mut doc = document(&raw, info_of(&unpacked, data.len(), 0));
+    doc.settings = docinfo::settings(&unpacked, &raw);
+    link_layers(&mut doc.layers, &doc.settings.stories);
+    let entities = entities::entities(&raw);
+    Ok((doc, entities))
+}
+
 /// Gives each layer the story it belongs to: the story that has a level on it.
 fn link_layers(layers: &mut [Layer], stories: &[vwx_model::Story]) {
     for layer in layers.iter_mut() {

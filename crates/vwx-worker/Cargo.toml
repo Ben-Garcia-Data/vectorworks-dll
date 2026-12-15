@@ -1,0 +1,17 @@
+[package]
+name = "vwx-worker"
+description = "Import worker: reads one file and writes its document settings and entities as JSON"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vwx_import_worker"
+path = "src/main.rs"
+
+[dependencies]
+vwx-read.workspace = true
+vwx-model.workspace = true
+serde_json.workspace = true
