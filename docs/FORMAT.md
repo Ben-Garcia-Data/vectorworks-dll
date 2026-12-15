@@ -279,6 +279,56 @@ fill taken from the class), and its parts are shapes held by its shape. The anno
 millimetres of the sheet times the scale: a label of `GF Plan` at (-18433, 12051) is at
 (-369, 241) on the sheet. Where the cut of a section viewport lies in the model is not decoded.
 
+The offsets above are those of files saved by 2026. The fields move with the version that saved
+the file, and not all by the same amount, so the reader takes the layout whose counts are
+followed by exactly as many 8-byte entries as the record has bytes left (and, should two fit,
+the one whose axes are square):
+
+| Saved by | Records seen | Box | Offset of placement | Axes | Scale | Counts |
+|---|---|---|---|---|---|---|
+| 2019 | 978, 1298 | 0x60 | 0xc8 | 0x22c | 0x2c0 | 0x32e |
+| 2020 | 1018 to 1522 | 0x68 | 0xd0 | 0x234 | 0x2c8 | 0x336 |
+| 2021, 2022 | 942 to 1398 | 0x68 | 0xd4 | 0x238 | 0x2cc | 0x33a |
+| 2024 | 946 to 1250 | 0x68 | 0xd4 | 0x238 | 0x2cc | 0x33e |
+| 2025 | 1092, 1100 | 0x68 | 0xd4 | 0x238 | 0x2de | 0x350 |
+| 2026 | 866 to 1082 | 0x68 | 0xd4 | 0x23e | 0x2e4 | 0x356 |
+
+Records of 2019 have a header 8 bytes shorter (see the box). The same viewport saved by 2024
+and by 2021 is the same up to 0x338, the 2021 one 4 bytes shorter before the counts. Checked in
+each: the axes are square in every viewport (plans, rotated plans, sections, elevations), the
+scales are those of drawings (25, 50, 75, 100, 250; fitted to the page: 229.3), the boxes lie on
+their paper (the viewports of an A4 landscape sheet within 148.5 by 105 mm of its centre, one
+touching its top), and the layers listed are layers of the file. Where the origin of the model
+lies was not checked against a drawing in versions before 2026. No viewport of a file saved by
+2018 or 2023 was at hand.
+
+The tags of the groups move too: in files saved by 2020 to 2025 a group opens with `TDMD` user
+data (keys `ccDT`, `ldom`, `SCDT`) and its tag comes in a later user data record that still
+comes before any drawn object; in files saved by 2019 the tag is at 0x48 of the user data (its
+header is shorter). Tags seen besides those above: `onna` and `mnna` (annotations), `mtcs`
+after `hcsc` or `ncsp`, and `ntcs` (a group holding a plug-in object). The byte at 0x55 does
+not tell the kept groups in older files: 0 in the `hcac`, `hcsc` and `ncsp` groups of 2021,
+1 in every group of 2019. The reader goes by the tags, and by that byte only for untagged
+groups.
+
+#### Paper of a sheet
+
+The paper of a sheet layer is in its layer record, not in a page setup: `u16` pages across and
+down at 0x252 and 0x254 (2026 layout), then the width and the height of its drawing area in
+inches as `f64` at 0x256 and 0x25e. They move with the texts of the layer as its sheet flag at
+0x24c does: at 0x236 by 2019, 0x23e by 2020, 0x242 by 2021 to 2024, 0x254 by 2025. That size
+is the whole sheet, what it prints and exports at: sheets named A0 to A4 hold those papers, two
+sheets exported as PDF have the page size of the PDF (A2 and A4 landscape), and the pages are
+those of its printer it takes, rounded up (594 by 420 mm on pages of 7.93 by 11.33 inches: 3 by
+2; always 1 by 1 by 2019). Design layers have zeros there. No sheet saved by 2026 was at hand:
+0x252 there is where the bytes around the sheet flag put it.
+
+The page setup (type 112, a child of the document or of a sheet layer, 1100 to 22270 bytes) is
+the printer's: a version at 0x50, the paper of the printer at 0x56 and its printable area at
+0x66 (each four `i32` in dots: top, left, bottom, right), `u16` resolutions at 0x76, and from
+0x126 the printer driver's own settings (device name as UTF-16 or as bytes, orientation, paper
+size). It is not the size of the sheet: a file with A4 sheets kept an A3 printer.
+
 ### Dimensions: type 63
 
 A dimension (848 bytes; its length as an `f64` at 0xb6, its offset at 0xbe) holds what it is
@@ -376,9 +426,8 @@ type 85 child is a mesh (see the table above).
 
 ### Not decoded yet
 
-What a viewport shows (layers, classes, crop, cut), cubic vertices of polylines, NURBS curve (111) on its own, slab (71), plug-in object (86), viewport
-(122), records and formats (47, 48), styles (102, 107, 127), what a saved view shows (its `svdn` and `ccst` user data), sheet layers, class
-attributes and visibility.
+Cubic vertices of polylines, NURBS curve (111) on its own, slab (71), plug-in object (86), records and formats (47, 48), styles (102, 107,
+127), what a saved view shows (its `svdn` and `ccst` user data), class attributes and visibility; viewports of files saved by 2018 or 2023.
 
 ## Document settings
 

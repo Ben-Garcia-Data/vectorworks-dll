@@ -194,11 +194,28 @@ fn texts_in(raw: &Raw, i: usize, place: &Affine, layer: &str, depth: usize, out:
     }
 }
 
-/// True for a group of a viewport that keeps a part of the drawing the viewport shows: the
-/// byte at 0x55 of the group is 1 (the three such groups of a section viewport and the one of
-/// an elevation in the corpus project; 0 in the groups of annotations and of the crop).
-fn keeps_drawing(group: &vwx_core::container::Record) -> bool {
-    group.bytes.get(0x55) == Some(&1)
+/// True for a group of a viewport that keeps a part of the drawing the viewport shows: it is
+/// tagged `hcsc`, `ncsp` or `hcac` (see [`tagged`]), or, not tagged as the crop or the
+/// annotations (`porc`, `onna`), the byte at 0x55 of the group is 1 (in files saved by 2026: the
+/// three such groups of a section viewport and the one of an elevation in the corpus project; 0
+/// in the groups of annotations and of the crop). Files saved by 2021 have 0 there in those
+/// groups too, and in files saved by 2019 (records 8 bytes shorter) it is 1 in every group: the
+/// tags decide.
+fn keeps_drawing(raw: &Raw, group: usize) -> bool {
+    tagged(raw, group, &[b"hcsc", b"ncsp", b"hcac"]) || (raw.records[group].bytes.get(0x55) == Some(&1) && !tagged(raw, group, &[b"porc", b"onna"]))
+}
+
+/// True for a group whose opening user data records carry one of `tags`: the four letters at
+/// 0x50 of a user data record, or at 0x48 in a file saved by 2019 (its record header is 8 bytes
+/// shorter; in later files 0x48 holds zeros). In files saved by 2026 the tag opens the group;
+/// older ones put `TDMD` records before it (a crop of 2021: `TDMD` keyed `ccDT`, `ldom`, `SCDT`,
+/// then `porc`).
+fn tagged(raw: &Raw, group: usize, tags: &[&[u8; 4]]) -> bool {
+    raw.children[group]
+        .iter()
+        .map(|&t| &raw.records[t])
+        .take_while(|t| t.kind() == kind::USER_DATA)
+        .any(|t| [0x50, 0x48].into_iter().any(|at| t.bytes.get(at..at + 4).is_some_and(|tag| tags.iter().any(|w| tag == &w[..]))))
 }
 
 /// True for a group that holds what cuts the hole of its object out of a wall: among its
@@ -208,10 +225,10 @@ pub(crate) fn cuts_wall(raw: &Raw, group: usize) -> bool {
     raw.children[group].iter().map(|&t| &raw.records[t]).any(|t| t.kind() == kind::USER_DATA && matches!(t.bytes.get(0x50..0x54), Some(b"gchw" | b"ggcw")))
 }
 
-/// True for the group of a viewport that holds its crop: it starts with user data tagged
-/// `porc` (sample 246).
+/// True for the group of a viewport that holds its crop: it is tagged `porc` (sample 246; see
+/// [`tagged`]).
 fn is_crop(raw: &Raw, group: usize) -> bool {
-    raw.children[group].first().is_some_and(|&t| raw.records[t].kind() == kind::USER_DATA && raw.records[t].bytes.get(0x50..0x54) == Some(b"porc"))
+    tagged(raw, group, &[b"porc"])
 }
 
 /// What a viewport keeps of the drawing it shows, as line segments on its sheet (metres): the
@@ -226,7 +243,7 @@ fn kept_drawing(raw: &Raw, viewport: usize, v: &shapes::Viewport) -> (Vec<[[f32;
     let (mut lines, mut fills) = (Vec::new(), Vec::new());
     for &group in raw.children[viewport].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP) {
         // (its other groups are its annotations and its crop)
-        if !keeps_drawing(&raw.records[group]) {
+        if !keeps_drawing(raw, group) {
             continue;
         }
         // its shapes, and the shapes those hold (the parts of what is cut)
@@ -322,7 +339,7 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
             let k = 1.0 / v.scale;
             let on_sheet = Affine { rows: [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]], offset: [0.0; 3] };
             builder.paper = v.scale;
-            for &group in raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(&raw.records[g]) && !is_crop(raw, g)) {
+            for &group in raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(raw, g) && !is_crop(raw, g)) {
                 builder.walk(group, &on_sheet, false, (i, 0), 0);
                 texts_in(raw, group, &on_sheet, &number, 0, &mut texts);
             }
@@ -350,16 +367,14 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
                 forward: v.axes[2].map(|x| -x as f32),
                 up: v.axes[1].map(|x| x as f32),
                 // a section viewport keeps what it cuts in a group tagged `hcsc`
-                section: raw.children[c]
-                    .iter()
-                    .filter(|&&g| raw.records[g].kind() == kind::GROUP)
-                    .any(|&g| raw.children[g].first().is_some_and(|&t| raw.records[t].kind() == kind::USER_DATA && raw.records[t].bytes.get(0x50..0x54) == Some(b"hcsc"))),
+                section: raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP).any(|&g| tagged(raw, g, &[b"hcsc"])),
                 // it shows the design layers it names as visible or greyed, and no others
                 hidden_layers: design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect(),
                 hidden_classes: v.classes.iter().filter(|(_, visibility)| *visibility == -1).filter_map(|(n, _)| raw.names.get(n).cloned()).collect(),
             });
         }
-        out.push(vwx_model::Sheet { id: i as u64, number, title, lines, fills, texts, viewports });
+        let paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
+        out.push(vwx_model::Sheet { id: i as u64, number, title, lines, fills, texts, viewports, paper });
     }
     out
 }
@@ -1498,6 +1513,11 @@ pub(crate) mod tests {
         // sheet 001 "Plans": a line, and a title block (a plug-in object at (100, 50)) with a text
         let mut sheet = layer("001", 0.0);
         sheet[0x24c] = 2;
+        // its paper: 16.5 x 11.7 inches (A3 landscape) on one page
+        sheet[0x252] = 1;
+        sheet[0x254] = 1;
+        sheet[0x256..0x25e].copy_from_slice(&(420.0f64 / 25.4).to_le_bytes());
+        sheet[0x25e..0x266].copy_from_slice(&(297.0f64 / 25.4).to_le_bytes());
         // its title, after its name
         let end = sheet.len() - 8;
         sheet.truncate(end);
@@ -1550,6 +1570,9 @@ pub(crate) mod tests {
         assert!(scene.meshes.is_empty());
         let sheet = &scene.sheets[0];
         assert_eq!((sheet.number.as_str(), sheet.title.as_str()), ("001", "Plans"));
+        let paper = sheet.paper.unwrap();
+        assert!((paper.width - 0.42).abs() < 1e-12 && (paper.height - 0.297).abs() < 1e-12 && paper.landscape());
+        assert_eq!((paper.columns, paper.rows), (1, 1));
         let v = &sheet.viewports[0];
         assert_eq!((v.name.as_str(), v.min, v.max, v.scale, v.forward), ("GF Plan", [-0.369, 0.027], [0.172, 0.275], 50.0, [0.0, 0.0, -1.0]));
         assert_eq!(v.origin, [-0.2, 0.1]);
@@ -1564,6 +1587,59 @@ pub(crate) mod tests {
         assert_eq!(sheet.fills[0].outline, [[-0.2, 0.1], [-0.18, 0.1], [-0.18, 0.11], [-0.2, 0.11]]);
         // the text of the title block, where the block is
         assert_eq!((sheet.texts[0].text.as_str(), sheet.texts[0].at), ("Plans", [0.105, 0.06, 0.0]));
+    }
+
+    #[test]
+    fn groups_of_a_viewport_are_told_apart_by_their_tags_in_every_version() {
+        let user_data = |at: usize, tag: &[u8; 4]| {
+            let mut r = record(kind::USER_DATA, 0x60, &[]);
+            r[at..at + 4].copy_from_slice(tag);
+            r
+        };
+        let group = |flag: u8| {
+            let mut g = record(kind::GROUP, 204, &[]);
+            g[0x55] = flag;
+            g
+        };
+        let end = || record(kind::END, 88, &[]);
+        let records = vec![
+            // 0: a crop saved by 2021: TDMD records before its tag
+            tagged(group(0), 1, 0, 0),
+            tagged(user_data(0x50, b"TDMD"), 2, 0, 0),
+            tagged(user_data(0x50, b"porc"), 2, 0, 0),
+            tagged(end(), 2, 0, 0),
+            // 4: a kept drawing saved by 2021: tagged, with 0 at 0x55
+            tagged(group(0), 1, 0, 0),
+            tagged(user_data(0x50, b"TDMD"), 3, 0, 0),
+            tagged(user_data(0x50, b"hcac"), 3, 0, 0),
+            tagged(end(), 3, 0, 0),
+            // 8: annotations saved by 2019: the tag 8 bytes earlier, 1 at 0x55
+            tagged(group(1), 1, 0, 0),
+            tagged(user_data(0x48, b"onna"), 4, 0, 0),
+            tagged(end(), 4, 0, 0),
+            // 11: a crop saved by 2019, 1 at 0x55
+            tagged(group(1), 1, 0, 0),
+            tagged(user_data(0x48, b"porc"), 5, 0, 0),
+            tagged(end(), 5, 0, 0),
+            // 14: a kept drawing and annotations saved by 2026, untagged: 0x55 decides
+            tagged(group(1), 1, 0, 0),
+            tagged(end(), 6, 0, 0),
+            tagged(group(0), 1, 0, 0),
+            tagged(end(), 7, 0, 0),
+            // 18: a tag after a drawn object is not the tag of the group
+            tagged(group(0), 1, 0, 0),
+            tagged(pen(record(kind::LINE, 140, &[(0x80, 1.0)])), 8, 0, 0),
+            tagged(user_data(0x50, b"hcac"), 8, 0, 0),
+            tagged(end(), 8, 0, 0),
+        ];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let groups = [0, 4, 8, 11, 14, 16, 18];
+        assert!(groups.iter().all(|&g| raw.records[g].kind() == kind::GROUP));
+        let crops: Vec<bool> = groups.iter().map(|&g| is_crop(&raw, g)).collect();
+        let kept: Vec<bool> = groups.iter().map(|&g| keeps_drawing(&raw, g)).collect();
+        assert_eq!(crops, [true, false, false, true, false, false, false]);
+        assert_eq!(kept, [false, true, false, false, true, false, false]);
     }
 
     #[test]
