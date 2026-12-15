@@ -112,7 +112,7 @@ pub fn entities(raw: &Raw) -> Vec<Value> {
         let mut e = Map::new();
         e.insert("id".into(), json!(i));
         if loose {
-            // a symbol tilted in 3D is stored as its loose shapes, like a shape drawn on the layer
+            // a shape drawn straight on the layer, outside any symbol or plug-in object
             e.insert("kind".into(), json!("geometry"));
             e.insert("shape".into(), json!(crate::kinds::name(k)));
         } else {
