@@ -137,6 +137,15 @@ pub fn open_with_entities(data: &[u8]) -> Result<(Document, Vec<serde_json::Valu
     Ok((doc, entities))
 }
 
+/// The sheet layers of a document, object by object (see [`vwx_model::Sheet::pieces`]), and
+/// its worksheets with where they are placed: what an importer needs to rebuild its sheets,
+/// without drawing the model.
+pub fn sheets(data: &[u8]) -> Result<(Vec<vwx_model::Sheet>, Vec<vwx_model::Worksheet>)> {
+    let unpacked = unpack(data)?;
+    let raw = Raw::new(&unpacked)?;
+    Ok((mesh::sheets(&raw), worksheet::read(&raw)))
+}
+
 /// Gives each layer the story it belongs to: the story that has a level on it.
 fn link_layers(layers: &mut [Layer], stories: &[vwx_model::Story]) {
     for layer in layers.iter_mut() {

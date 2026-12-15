@@ -499,6 +499,31 @@ pub struct Sheet {
     /// Its paper, when read: the size of its drawing area.
     #[serde(default)]
     pub paper: Option<Paper>,
+    /// What `lines`, `fills` and `texts` hold, object by object in their order: each piece
+    /// takes the next `lines`, `fills` and `texts` of the sheet.
+    #[serde(default)]
+    pub pieces: Vec<SheetPiece>,
+}
+
+/// One object drawn on a sheet, as [`Sheet::pieces`] lists them: an object of the sheet
+/// itself, an annotation of a viewport, or the drawing a viewport keeps.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SheetPiece {
+    /// The object.
+    pub id: u64,
+    /// Its kind ("line", "text", "group", "plug-in object", ..), or "kept drawing" for what a
+    /// viewport keeps of the drawing it shows.
+    pub kind: String,
+    /// The plug-in a plug-in object is ("Title Block Border", ..).
+    #[serde(default)]
+    pub plugin: Option<String>,
+    /// The viewport whose annotation or kept drawing it is.
+    #[serde(default)]
+    pub viewport: Option<u64>,
+    /// How many of the lines, fills and texts of the sheet it takes.
+    pub lines: u32,
+    pub fills: u32,
+    pub texts: u32,
 }
 
 /// The paper of a sheet layer: the size of its drawing area in metres on paper (the size it is
@@ -548,6 +573,15 @@ pub struct Viewport {
     /// The design layers it does not show, and the classes it does not show, by name.
     pub hidden_layers: Vec<String>,
     pub hidden_classes: Vec<String>,
+    /// The design layers and the classes it shows greyed, by name.
+    #[serde(default)]
+    pub greyed_layers: Vec<String>,
+    #[serde(default)]
+    pub greyed_classes: Vec<String>,
+    /// The outline of its crop on the sheet (metres on paper), when it has one; the box is
+    /// that of the crop.
+    #[serde(default)]
+    pub crop: Vec<[f32; 2]>,
 }
 
 /// A text of the document (metres, Z up).

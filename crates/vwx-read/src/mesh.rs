@@ -163,34 +163,40 @@ fn texts_in(raw: &Raw, i: usize, place: &Affine, layer: &str, depth: usize, out:
         return;
     }
     for &c in &raw.children[i] {
-        let r = &raw.records[c];
-        match r.kind() {
-            kind::TEXT => {
-                let Some(t) = shapes::text(r) else { continue };
-                // the top left corner of its box, where its object puts it
-                let at = place.apply([t.at[0], t.at[1], 0.0]);
-                // (as large as its placement makes it: an annotation of a viewport is drawn at
-                // the scale of the viewport)
-                let k = (place.rows[0][0].powi(2) + place.rows[0][1].powi(2) + place.rows[0][2].powi(2)).sqrt();
-                out.push(vwx_model::Text {
-                    id: c as u64,
-                    layer: layer.to_string(),
-                    text: t.text,
-                    at: at.map(|v| (v * SCALE) as f32),
-                    width: (t.width * k * SCALE) as f32,
-                    height: (t.height * k * SCALE) as f32,
-                    size: t.size as f32,
-                    lines: t.lines,
-                });
-            }
-            // (a dimension holds its lines and, in a group, its text, where they are drawn)
-            kind::GROUP | kind::DIMENSION => texts_in(raw, c, place, layer, depth + 1, out),
-            kind::PLUG_IN_OBJECT => {
-                let place = shapes::plug_in_placement(r).map_or(*place, |p| p.then(place));
-                texts_in(raw, c, &place, layer, depth + 1, out);
-            }
-            _ => {}
+        text_of(raw, c, place, layer, depth, out);
+    }
+}
+
+/// Adds the texts of record `c`: itself when it is a text, else those inside it (see
+/// [`texts_in`]).
+fn text_of(raw: &Raw, c: usize, place: &Affine, layer: &str, depth: usize, out: &mut Vec<vwx_model::Text>) {
+    let r = &raw.records[c];
+    match r.kind() {
+        kind::TEXT => {
+            let Some(t) = shapes::text(r) else { return };
+            // the top left corner of its box, where its object puts it
+            let at = place.apply([t.at[0], t.at[1], 0.0]);
+            // (as large as its placement makes it: an annotation of a viewport is drawn at
+            // the scale of the viewport)
+            let k = (place.rows[0][0].powi(2) + place.rows[0][1].powi(2) + place.rows[0][2].powi(2)).sqrt();
+            out.push(vwx_model::Text {
+                id: c as u64,
+                layer: layer.to_string(),
+                text: t.text,
+                at: at.map(|v| (v * SCALE) as f32),
+                width: (t.width * k * SCALE) as f32,
+                height: (t.height * k * SCALE) as f32,
+                size: t.size as f32,
+                lines: t.lines,
+            });
         }
+        // (a dimension holds its lines and, in a group, its text, where they are drawn)
+        kind::GROUP | kind::DIMENSION => texts_in(raw, c, place, layer, depth + 1, out),
+        kind::PLUG_IN_OBJECT => {
+            let place = shapes::plug_in_placement(r).map_or(*place, |p| p.then(place));
+            texts_in(raw, c, &place, layer, depth + 1, out);
+        }
+        _ => {}
     }
 }
 
@@ -303,8 +309,9 @@ fn kept_drawing(raw: &Raw, viewport: usize, v: &shapes::Viewport) -> (Vec<[[f32;
     (lines, fills)
 }
 
-/// The sheet layers of a document: what is drawn on each (lines, arcs, outlines; texts).
-fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
+/// The sheet layers of a document: what is drawn on each (lines, arcs, outlines; texts), object
+/// by object (see [`vwx_model::Sheet::pieces`]).
+pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
     let mut out = Vec::new();
     // the design layers: reference number and name
     let design_layers: Vec<(u32, String)> =
@@ -327,37 +334,57 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
             textures: crate::textures::Colours::default(),
             inherited: None,
         };
-        for &child in &raw.children[i] {
+        let mut sheet = vwx_model::Sheet { id: i as u64, number, title, ..vwx_model::Sheet::default() };
+        // the objects of the sheet itself (its viewports are drawn below)
+        for &child in raw.children[i].iter().filter(|&&c| raw.records[c].kind() != kind::VIEWPORT) {
             builder.walk(child, &Affine::IDENTITY, false, (i, 0), 0);
+            add_piece(raw, &mut builder, &mut sheet, child, &Affine::IDENTITY, None);
         }
-        let mut texts = Vec::new();
-        texts_in(raw, i, &Affine::IDENTITY, &number, 0, &mut texts);
         // the annotations of its viewports (labels, dimensions, notes): drawn in the
-        // millimetres of the sheet times the scale of the viewport
+        // millimetres of the sheet times the scale of the viewport; each object of a group of
+        // annotations a piece of its own (a label is told apart from a note)
         for &c in raw.children[i].iter().filter(|&&c| raw.records[c].kind() == kind::VIEWPORT) {
             let Some(v) = shapes::viewport(&raw.records[c]) else { continue };
             let k = 1.0 / v.scale;
             let on_sheet = Affine { rows: [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]], offset: [0.0; 3] };
             builder.paper = v.scale;
-            for &group in raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(raw, g) && !is_crop(raw, g)) {
-                builder.walk(group, &on_sheet, false, (i, 0), 0);
-                texts_in(raw, group, &on_sheet, &number, 0, &mut texts);
+            // (the groups of annotations and the groups they hold are opened, depth first in
+            // their order; what else they hold is a piece)
+            let mut todo: Vec<(usize, usize)> =
+                raw.children[c].iter().rev().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(raw, g) && !is_crop(raw, g)).map(|&g| (g, 0)).collect();
+            while let Some((part, depth)) = todo.pop() {
+                match raw.records[part].kind() {
+                    kind::USER_DATA | kind::END => {}
+                    kind::GROUP if depth < MAX_DEPTH => todo.extend(raw.children[part].iter().rev().map(|&p| (p, depth + 1))),
+                    _ => {
+                        builder.walk(part, &on_sheet, false, (i, 0), 0);
+                        add_piece(raw, &mut builder, &mut sheet, part, &on_sheet, Some(c as u64));
+                    }
+                }
             }
             builder.paper = 1.0;
         }
-        let mut lines = Vec::new();
-        for batch in builder.batches.values() {
-            let point = |k: u32| [batch.mesh.positions[3 * k as usize], batch.mesh.positions[3 * k as usize + 1]];
-            lines.extend(batch.mesh.lines.as_chunks::<2>().0.iter().map(|pair| [point(pair[0]), point(pair[1])]));
-        }
-        let mut viewports = Vec::new();
-        let mut fills = Vec::new();
         for &c in raw.children[i].iter().filter(|&&c| raw.records[c].kind() == kind::VIEWPORT) {
             let Some(v) = shapes::viewport(&raw.records[c]) else { continue };
             let (kept, filled) = kept_drawing(raw, c, &v);
-            lines.extend(kept);
-            fills.extend(filled);
-            viewports.push(vwx_model::Viewport {
+            if !kept.is_empty() || !filled.is_empty() {
+                sheet.pieces.push(vwx_model::SheetPiece {
+                    id: c as u64,
+                    kind: "kept drawing".into(),
+                    plugin: None,
+                    viewport: Some(c as u64),
+                    lines: kept.len() as u32,
+                    fills: filled.len() as u32,
+                    texts: 0,
+                });
+            }
+            sheet.lines.extend(kept);
+            sheet.fills.extend(filled);
+            // the layers and classes it names, by their visibility there
+            let named = |list: &[(u32, i16)], visibility: i16| -> Vec<String> { list.iter().filter(|(_, v)| *v == visibility).filter_map(|(n, _)| raw.names.get(n).cloned()).collect() };
+            let greyed_layers: Vec<String> =
+                design_layers.iter().filter(|(number, _)| v.layers.iter().any(|(n, visibility)| n == number && *visibility == 2)).map(|(_, name)| name.clone()).collect();
+            sheet.viewports.push(vwx_model::Viewport {
                 id: c as u64,
                 name: raw.name(c).unwrap_or_default().to_string(),
                 min: v.min.map(|x| (x * SCALE) as f32),
@@ -370,13 +397,62 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
                 section: raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP).any(|&g| tagged(raw, g, &[b"hcsc"])),
                 // it shows the design layers it names as visible or greyed, and no others
                 hidden_layers: design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect(),
-                hidden_classes: v.classes.iter().filter(|(_, visibility)| *visibility == -1).filter_map(|(n, _)| raw.names.get(n).cloned()).collect(),
+                hidden_classes: named(&v.classes, -1),
+                greyed_layers,
+                greyed_classes: named(&v.classes, 2),
+                crop: crop(raw, c, &v),
             });
         }
-        let paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
-        out.push(vwx_model::Sheet { id: i as u64, number, title, lines, fills, texts, viewports, paper });
+        sheet.paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
+        out.push(sheet);
     }
     out
+}
+
+/// Ends the piece of `sheet` that object `c` is: the lines `builder` drew of it (then cleared)
+/// and its texts, placed by `place`. An object that draws nothing gives no piece.
+fn add_piece(raw: &Raw, builder: &mut Builder<'_, '_>, sheet: &mut vwx_model::Sheet, c: usize, place: &Affine, viewport: Option<u64>) {
+    let before = (sheet.lines.len(), sheet.texts.len());
+    for batch in std::mem::take(&mut builder.batches).into_values() {
+        let point = |k: u32| [batch.mesh.positions[3 * k as usize], batch.mesh.positions[3 * k as usize + 1]];
+        sheet.lines.extend(batch.mesh.lines.as_chunks::<2>().0.iter().map(|pair| [point(pair[0]), point(pair[1])]));
+    }
+    text_of(raw, c, place, &sheet.number, 0, &mut sheet.texts);
+    let (lines, texts) = (sheet.lines.len() - before.0, sheet.texts.len() - before.1);
+    if lines + texts == 0 {
+        return;
+    }
+    let r = &raw.records[c];
+    sheet.pieces.push(vwx_model::SheetPiece {
+        id: c as u64,
+        kind: crate::kinds::name(r.kind()).to_string(),
+        plugin: (r.kind() == kind::PLUG_IN_OBJECT).then(|| crate::records::plug_in(raw, c).cloned()).flatten(),
+        viewport,
+        lines: lines as u32,
+        fills: 0,
+        texts: texts as u32,
+    });
+}
+
+/// The outline of the crop of viewport `c` on its sheet (metres): the shape its group tagged
+/// `porc` holds, in the millimetres of the sheet. The box of a viewport is that of its crop, so
+/// an outline whose bounds miss the box is not taken (nor one of fewer than three points).
+fn crop(raw: &Raw, c: usize, v: &shapes::Viewport) -> Vec<[f32; 2]> {
+    let Some(group) = raw.children[c].iter().copied().find(|&g| raw.records[g].kind() == kind::GROUP && is_crop(raw, g)) else { return Vec::new() };
+    let Some(outline) = raw.children[group].iter().filter_map(|&s| shapes::outline(&raw.records[s])).find(|o| o.len() >= 3) else { return Vec::new() };
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &outline {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let size = (v.max[0] - v.min[0]).max(v.max[1] - v.min[1]);
+    let near = |a: f64, b: f64| (a - b).abs() <= (0.01 * size).max(1.0);
+    if !(0..2).all(|k| near(lo[k], v.min[k]) && near(hi[k], v.max[k])) || outline.iter().flatten().any(|x| !x.is_finite()) {
+        return Vec::new();
+    }
+    outline.iter().map(|p| [(p[0] * SCALE) as f32, (p[1] * SCALE) as f32]).collect()
 }
 
 /// The saved views of a document: a type 49 record each, named in the name list, with the way
@@ -1587,6 +1663,60 @@ pub(crate) mod tests {
         assert_eq!(sheet.fills[0].outline, [[-0.2, 0.1], [-0.18, 0.1], [-0.18, 0.11], [-0.2, 0.11]]);
         // the text of the title block, where the block is
         assert_eq!((sheet.texts[0].text.as_str(), sheet.texts[0].at), ("Plans", [0.105, 0.06, 0.0]));
+        // object by object: the line of the sheet, the title block (its text), the annotation of
+        // the viewport (record 6), then what the viewport keeps
+        let pieces: Vec<(u64, &str, Option<u64>, u32, u32, u32)> = sheet.pieces.iter().map(|p| (p.id, p.kind.as_str(), p.viewport, p.lines, p.fills, p.texts)).collect();
+        assert_eq!(
+            pieces,
+            [(2, "line", None, 1, 0, 0), (3, "plug-in object", None, 0, 0, 1), (12, "line", Some(6), 1, 0, 0), (6, "kept drawing", Some(6), 1, 1, 0)]
+        );
+        // every line, fill and text of the sheet is in a piece
+        let sums = sheet.pieces.iter().fold((0, 0, 0), |(l, f, t), p| (l + p.lines as usize, f + p.fills as usize, t + p.texts as usize));
+        assert_eq!(sums, (sheet.lines.len(), sheet.fills.len(), sheet.texts.len()));
+        // no crop group: no crop
+        assert!(v.crop.is_empty());
+    }
+
+    #[test]
+    fn the_crop_of_a_viewport_is_taken_when_it_fills_its_box() {
+        let mut sheet = layer("001", 0.0);
+        sheet[0x24c] = 2;
+        let mut tag = record(kind::USER_DATA, 84, &[]);
+        tag[0x50..0x54].copy_from_slice(b"porc");
+        // a viewport whose box is 100 x 50 mm from (-50, -25), cropped by a rectangle of that box
+        let viewport = || record(kind::VIEWPORT, 1082, &[(0x68, 25.0), (0x70, -50.0), (0x78, -25.0), (0x80, 50.0), (0x23e, 1.0), (0x25e, 1.0), (0x27e, 1.0), (0x2e4, 50.0)]);
+        let crop = |w: f64| {
+            // from (-50, -25) (y, then x), along x
+            let mut r = record(kind::RECTANGLE, 188, &[(0x8c, -25.0), (0x94, -50.0), (0xa4, 1.0), (0xac, w), (0xb4, 50.0)]);
+            r[0x64] = 1;
+            r
+        };
+        let records = vec![
+            tagged(sheet, 1, 1, 0),
+            tagged(viewport(), 2, 0, 0),
+            tagged(record(kind::GROUP, 204, &[]), 3, 0, 0),
+            tagged(tag.clone(), 4, 0, 0),
+            tagged(crop(100.0), 4, 0, 0),
+            tagged(record(kind::END, 88, &[]), 4, 0, 0),
+            tagged(record(kind::END, 88, &[]), 3, 0, 0),
+            // one whose crop misses its box is taken uncropped
+            tagged(viewport(), 2, 0, 0),
+            tagged(record(kind::GROUP, 204, &[]), 5, 0, 0),
+            tagged(tag, 6, 0, 0),
+            tagged(crop(10.0), 6, 0, 0),
+            tagged(record(kind::END, 88, &[]), 6, 0, 0),
+            tagged(record(kind::END, 88, &[]), 5, 0, 0),
+            tagged(record(kind::END, 88, &[]), 2, 0, 0),
+        ];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let sheet = &sheets(&raw)[0];
+        assert_eq!(sheet.viewports.len(), 2);
+        let crop = &sheet.viewports[0].crop;
+        assert!(crop.len() >= 4, "{crop:?}");
+        let (lo, hi) = crop.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        assert!((lo[0] + 0.05).abs() < 1e-6 && (lo[1] + 0.025).abs() < 1e-6 && (hi[0] - 0.05).abs() < 1e-6 && (hi[1] - 0.025).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(sheet.viewports[1].crop.is_empty());
     }
 
     #[test]
