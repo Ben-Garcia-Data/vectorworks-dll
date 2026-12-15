@@ -15,11 +15,33 @@ const INCH: f64 = 0.0254;
 
 /// All settings of a document.
 pub fn settings(unpacked: &Unpacked, raw: &Raw) -> DocumentSettings {
-    let header = &unpacked.document;
+    let header = &*aligned(&unpacked.document);
     let (level_types, level_templates) = (level_types(raw), level_templates(raw));
     let mut stories = stories(raw);
     stories.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
     DocumentSettings { units: units(header), origin: origin(header), georeference: georeference(raw), stories, level_types, level_templates, project: project(raw), page: page(header) }
+}
+
+/// Length of the document header of the current layout, whose offsets the readers here use.
+const CURRENT_LEN: usize = 0x9e0;
+
+/// The document header in the current layout. Files saved by older versions have a shorter
+/// header whose fields from the page settings (0xf6) on sit earlier, by an amount that follows
+/// from the length (samples: 0x9dc four bytes, 0x9d4 and 0x9c0 twelve bytes; in 0x9c0 the bytes
+/// after the user origin move further, which nothing here reads). Those are padded at the front;
+/// a header of any other length is taken as it is.
+pub fn aligned(header: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let shift = match header.len() {
+        0x9dc | 0x9d4 => CURRENT_LEN - header.len(),
+        0x9c0 => 12,
+        _ => 0,
+    };
+    if shift == 0 {
+        return header.into();
+    }
+    let mut h = vec![0u8; shift];
+    h.extend_from_slice(header);
+    h.into()
 }
 
 /// A text of the document header: UTF-16 up to its zero, within `room` bytes.
@@ -322,6 +344,23 @@ mod tests {
         let u = units(&h);
         assert_eq!((u.secondary.format, u.secondary.show_mark, u.angle), (UnitFormat::DecimalFeetInches, true, AngleUnit::Radians));
         assert!((u.secondary.metres_per_unit - 0.0254).abs() < 1e-12);
+    }
+
+    #[test]
+    fn older_headers_are_aligned_to_the_current_layout() {
+        // 25.4 units per inch, page columns and the user origin y, each `shift` bytes earlier
+        for (len, shift) in [(0x9dc, 4), (0x9d4, 12), (0x9c0, 12), (CURRENT_LEN, 0)] {
+            let mut h = vec![0u8; len];
+            h[0x118 - shift..0x120 - shift].copy_from_slice(&25.4f64.to_le_bytes());
+            h[0xf6 - shift] = 5;
+            h[0x882 - shift..0x88a - shift].copy_from_slice(&1000.0f64.to_le_bytes());
+            let a = aligned(&h);
+            assert!((units(&a).primary.metres_per_unit - 0.001).abs() < 1e-12, "{len:#x}");
+            assert_eq!(page(&a).columns, 5);
+            assert_eq!(origin(&a).y, 1.0);
+        }
+        // an unknown length is read as it is
+        assert_eq!(&*aligned(&[1, 2, 3]), [1, 2, 3]);
     }
 
     #[test]

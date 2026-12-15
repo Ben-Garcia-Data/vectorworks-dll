@@ -39,6 +39,7 @@ objects besides user data).
 | 0x58 | `u32be` | ? | `0x1160` |
 | 0x5c | `u32be` | ? | `0x915b` |
 | 0x62 | text | `BUILD: <number>` | |
+| 0x91 | `u8` | 1 when the body is compressed, 0 when it is not | 0 in files saved by 2018 and 2019 |
 
 The first version is the one the document was first made with (corpus: 12.0.0 to 32.0.0), the
 second the one that saved it. Version 13 is Vectorworks 2008; year = major + 1995.
@@ -49,6 +50,10 @@ VW 12.5, 2009 and 2010 have the same first 14 bytes with document header length 
 `VectorWorks 9`/`VectorWorks 10` at 0x0e. Whether their body is compressed is not known.
 
 ## Document header (0x9e0 bytes, little-endian)
+
+Older versions write a shorter one whose fields from the page settings (0xf6) on sit earlier:
+`0x9dc` (2020) by 4 bytes, `0x9d4` (2019) and `0x9c0` (2018) by 12; in `0x9c0` the bytes after
+the user origin move further still. The offsets below are those of the `0x9e0` layout.
 
 Settings of the document, uncompressed. Seen in it: its own length as `u32le` at 4, pointers
 (see "Addresses"), UTF-16LE unit names (`Feet & Inches`, ` sq ft`, `Cubic Feet`), `f64` values,
@@ -61,6 +66,10 @@ At `header length + document header length`: blocks, each a `u32le` length and a
 block (public format: varint uncompressed length, then literals and copies). Every block but the
 last unpacks to exactly 1 MiB; the joined output is one stream, records run across block
 borders.
+
+When the header byte at 0x91 is 0 the body is not compressed: the records follow the document
+header as they are, up to the end of the file. A few of them stop after the UUID or a little
+later (lengths 0x48 to 0x4e, no payload); the reader pads those to a whole record header.
 
 ## Records
 

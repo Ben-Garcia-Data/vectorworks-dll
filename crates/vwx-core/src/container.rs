@@ -3,6 +3,7 @@
 //! ```text
 //! file      = header (0x94 bytes) · document header · block*
 //! block     = u32le length · snappy block of that length
+//!             (or, when the header byte at 0x91 is 0, the records themselves, not compressed)
 //! body      = the blocks, unpacked and joined (each block holds at most 1 MiB)
 //! body      = record*
 //! record    = u64le length (itself included) · record header to 0x50 · payload
@@ -37,16 +38,19 @@ pub struct Unpacked {
     pub document: Vec<u8>,
     /// The records, unpacked.
     pub body: Vec<u8>,
-    /// Number of compressed blocks the body came in.
+    /// Number of compressed blocks the body came in (0: the body is not compressed).
     pub blocks: usize,
 }
 
-/// Takes a file apart. Reads files saved by Vectorworks 2019 and later (the oldest checked);
-/// older headers are recognised and refused.
+/// Takes a file apart. Reads files saved by the 2018 version and later (the oldest checked), with
+/// a compressed body or (2018 and 2019) without; older headers are recognised and refused.
 pub fn unpack(data: &[u8]) -> Result<Unpacked> {
     let header = Header::parse(data).ok_or_else(|| Error::NotVwx("no Vectorworks header".into()))?;
     let start = header.body_at();
     let document = data.get(header.len..start).ok_or_else(|| Error::Corrupt("the document header runs past the end of the file".into()))?;
+    if let Some(body) = uncompressed_body(data, start) {
+        return Ok(Unpacked { header, document: document.to_vec(), body, blocks: 0 });
+    }
     let mut body = Vec::new();
     let mut at = start;
     let mut blocks = 0;
@@ -66,6 +70,40 @@ pub fn unpack(data: &[u8]) -> Result<Unpacked> {
         blocks += 1;
     }
     Ok(Unpacked { header, document: document.to_vec(), body, blocks })
+}
+
+/// Byte of the header that is 1 when the body is compressed and 0 when the records follow the
+/// document header as they are (seen in files saved by the 2018 and 2019 versions).
+const COMPRESSED_AT: usize = 0x91;
+
+/// Shortest record seen: its header up to the end of the UUID, without the four-letter tag at
+/// 0x48 and without payload.
+const SHORTEST_RECORD: usize = 0x48;
+
+/// The body of a file that was saved without compression: the records after the document header,
+/// each record shorter than [`RECORD_HEADER`] padded with zeros to that length, so that every
+/// record has a whole header. `None` when the header says the body is compressed, or when the
+/// bytes do not run as records exactly to the end of the file.
+fn uncompressed_body(data: &[u8], start: usize) -> Option<Vec<u8>> {
+    if *data.get(COMPRESSED_AT)? != 0 {
+        return None;
+    }
+    let mut body = Vec::with_capacity(data.len().saturating_sub(start));
+    let mut at = start;
+    while at < data.len() {
+        let len = usize::try_from(le::u64(data, at)?).ok()?;
+        if len < SHORTEST_RECORD || len > data.len() - at {
+            return None;
+        }
+        let from = body.len();
+        body.extend_from_slice(&data[at..at + len]);
+        if len < RECORD_HEADER {
+            body.resize(from + RECORD_HEADER, 0);
+            body[from..from + 8].copy_from_slice(&(RECORD_HEADER as u64).to_le_bytes());
+        }
+        at += len;
+    }
+    Some(body)
 }
 
 /// One record of the body.
@@ -203,6 +241,37 @@ pub(crate) mod tests {
         let body: Vec<u8> = kinds.iter().flat_map(|&(k, p)| record(k, p, &[])).collect();
         let recs = records(&body).unwrap();
         assert_eq!(parents(&recs), [None, Some(0), Some(1), Some(2), Some(1), Some(0), Some(0), None]);
+    }
+
+    #[test]
+    fn reads_a_body_that_is_not_compressed() {
+        // records straight after the document header, the header flag at 0x91 cleared; one record
+        // stops after its UUID (0x48 bytes) and is padded to a whole header
+        let mut short = record(76, 2, &[]);
+        short.truncate(SHORTEST_RECORD);
+        short[0..8].copy_from_slice(&(SHORTEST_RECORD as u64).to_le_bytes());
+        short[0x38..0x48].copy_from_slice(&[9; 16]);
+        let mut body = record(31, 1, b"layer");
+        body.extend(&short);
+        body.extend(record(2, 2, &[1; 60]));
+        let document = [7u8; 40];
+        let mut data = crate::header::tests::header_2027(document.len() as u32, 0);
+        data[COMPRESSED_AT] = 0;
+        data.extend(document);
+        data.extend(&body);
+        let u = unpack(&data).unwrap();
+        assert_eq!(u.blocks, 0);
+        assert_eq!(u.document, [7u8; 40]);
+        let recs = records(&u.body).unwrap();
+        assert_eq!(recs.iter().map(|r| r.kind()).collect::<Vec<_>>(), [31, 76, 2]);
+        assert_eq!(recs[1].bytes.len(), RECORD_HEADER);
+        assert_eq!(recs[1].uuid(), [9; 16]);
+        assert!(recs[1].payload().is_empty());
+        assert_eq!(recs[2].payload(), [1; 60]);
+        assert_eq!(parents(&recs), [None, Some(0), Some(0)]);
+        // bytes that do not run as records to the end are not taken for a body
+        data.push(0);
+        assert!(unpack(&data).is_err());
     }
 
     #[test]
