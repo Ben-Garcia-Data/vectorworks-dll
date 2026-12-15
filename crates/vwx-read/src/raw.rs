@@ -214,6 +214,14 @@ pub fn layer_hidden(record: &[u8]) -> bool {
     le::u16(record, 0xd8) == Some(0xffff)
 }
 
+/// The elevation of a layer, in millimetres. Where it is kept depends on the saving version and
+/// does not move with the texts by the same amount: 0x1fc when the texts start at 0x292 (2021 to
+/// 2024), 0x20e when they start at 0x2a2 (2026). For a layout not checked yet it is 0.
 pub fn layer_elevation(record: &[u8]) -> f64 {
-    layer_at(record, 0x20e).and_then(|at| le::f64(record, at)).filter(|z| z.is_finite()).unwrap_or(0.0)
+    let at = match layer_texts_at(record).map(|(start, _)| start) {
+        Some(0x292) => 0x1fc,
+        Some(0x2a2) | None => 0x20e,
+        Some(_) => return 0.0,
+    };
+    le::f64(record, at).filter(|z| z.is_finite() && (z.abs() < 1e9) && (*z == 0.0 || z.abs() > 1e-6)).unwrap_or(0.0)
 }
