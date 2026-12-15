@@ -86,6 +86,8 @@ pub fn scene_and_drawn(raw: &Raw, info: Info) -> (Scene, Vec<bool>) {
         paper: 1.0,
         textures: crate::textures::Colours::default(),
         inherited: None,
+        forms: None,
+        plan: None,
     };
     for (i, r) in raw.records.iter().enumerate() {
         // a sheet layer is paper, not part of the model; a private layer is Vectorworks' own
@@ -163,34 +165,45 @@ fn texts_in(raw: &Raw, i: usize, place: &Affine, layer: &str, depth: usize, out:
         return;
     }
     for &c in &raw.children[i] {
-        let r = &raw.records[c];
-        match r.kind() {
-            kind::TEXT => {
-                let Some(t) = shapes::text(r) else { continue };
-                // the top left corner of its box, where its object puts it
-                let at = place.apply([t.at[0], t.at[1], 0.0]);
-                // (as large as its placement makes it: an annotation of a viewport is drawn at
-                // the scale of the viewport)
-                let k = (place.rows[0][0].powi(2) + place.rows[0][1].powi(2) + place.rows[0][2].powi(2)).sqrt();
-                out.push(vwx_model::Text {
-                    id: c as u64,
-                    layer: layer.to_string(),
-                    text: t.text,
-                    at: at.map(|v| (v * SCALE) as f32),
-                    width: (t.width * k * SCALE) as f32,
-                    height: (t.height * k * SCALE) as f32,
-                    size: t.size as f32,
-                    lines: t.lines,
-                });
-            }
-            // (a dimension holds its lines and, in a group, its text, where they are drawn)
-            kind::GROUP | kind::DIMENSION => texts_in(raw, c, place, layer, depth + 1, out),
-            kind::PLUG_IN_OBJECT => {
-                let place = shapes::plug_in_placement(r).map_or(*place, |p| p.then(place));
-                texts_in(raw, c, &place, layer, depth + 1, out);
-            }
-            _ => {}
+        text_of(raw, c, place, layer, depth, out);
+    }
+}
+
+/// Adds the texts of record `c`: itself when it is a text, else those inside it (see
+/// [`texts_in`]).
+fn text_of(raw: &Raw, c: usize, place: &Affine, layer: &str, depth: usize, out: &mut Vec<vwx_model::Text>) {
+    let r = &raw.records[c];
+    match r.kind() {
+        kind::TEXT => {
+            let Some(t) = shapes::text(r) else { return };
+            // the top left corner of its box, where its object puts it
+            let at = place.apply([t.at[0], t.at[1], 0.0]);
+            // (as large as its placement makes it: an annotation of a viewport is drawn at
+            // the scale of the viewport)
+            let k = (place.rows[0][0].powi(2) + place.rows[0][1].powi(2) + place.rows[0][2].powi(2)).sqrt();
+            out.push(vwx_model::Text {
+                id: c as u64,
+                layer: layer.to_string(),
+                text: t.text,
+                at: at.map(|v| (v * SCALE) as f32),
+                width: (t.width * k * SCALE) as f32,
+                height: (t.height * k * SCALE) as f32,
+                size: t.size as f32,
+                lines: t.lines,
+                rotation: {
+                    let x = place.direction([1.0, 0.0, 0.0]);
+                    let turn = x[1].atan2(x[0]).to_degrees();
+                    if turn.abs() < 1e-6 { 0.0 } else { turn as f32 }
+                },
+            });
         }
+        // (a dimension holds its lines and, in a group, its text, where they are drawn)
+        kind::GROUP | kind::DIMENSION => texts_in(raw, c, place, layer, depth + 1, out),
+        kind::PLUG_IN_OBJECT => {
+            let place = shapes::plug_in_placement(r).map_or(*place, |p| p.then(place));
+            texts_in(raw, c, &place, layer, depth + 1, out);
+        }
+        _ => {}
     }
 }
 
@@ -303,8 +316,9 @@ fn kept_drawing(raw: &Raw, viewport: usize, v: &shapes::Viewport) -> (Vec<[[f32;
     (lines, fills)
 }
 
-/// The sheet layers of a document: what is drawn on each (lines, arcs, outlines; texts).
-fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
+/// The sheet layers of a document: what is drawn on each (lines, arcs, outlines; texts), object
+/// by object (see [`vwx_model::Sheet::pieces`]).
+pub fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
     let mut out = Vec::new();
     // the design layers: reference number and name
     let design_layers: Vec<(u32, String)> =
@@ -326,38 +340,69 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
             paper: 1.0,
             textures: crate::textures::Colours::default(),
             inherited: None,
+            forms: None,
+            plan: None,
         };
-        for &child in &raw.children[i] {
+        let mut sheet = vwx_model::Sheet { id: i as u64, number, title, ..vwx_model::Sheet::default() };
+        // the objects of the sheet itself (its viewports are drawn below)
+        for &child in raw.children[i].iter().filter(|&&c| raw.records[c].kind() != kind::VIEWPORT) {
             builder.walk(child, &Affine::IDENTITY, false, (i, 0), 0);
+            add_piece(raw, &mut builder, &mut sheet, child, &Affine::IDENTITY, None);
         }
-        let mut texts = Vec::new();
-        texts_in(raw, i, &Affine::IDENTITY, &number, 0, &mut texts);
         // the annotations of its viewports (labels, dimensions, notes): drawn in the
-        // millimetres of the sheet times the scale of the viewport
+        // millimetres of the sheet times the scale of the viewport; each object of a group of
+        // annotations a piece of its own (a label is told apart from a note)
         for &c in raw.children[i].iter().filter(|&&c| raw.records[c].kind() == kind::VIEWPORT) {
             let Some(v) = shapes::viewport(&raw.records[c]) else { continue };
             let k = 1.0 / v.scale;
             let on_sheet = Affine { rows: [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]], offset: [0.0; 3] };
             builder.paper = v.scale;
-            for &group in raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(raw, g) && !is_crop(raw, g)) {
-                builder.walk(group, &on_sheet, false, (i, 0), 0);
-                texts_in(raw, group, &on_sheet, &number, 0, &mut texts);
+            // (the groups of annotations and the groups they hold are opened, depth first in
+            // their order; what else they hold is a piece)
+            let mut todo: Vec<(usize, usize)> =
+                raw.children[c].iter().rev().filter(|&&g| raw.records[g].kind() == kind::GROUP && !keeps_drawing(raw, g) && !is_crop(raw, g)).map(|&g| (g, 0)).collect();
+            while let Some((part, depth)) = todo.pop() {
+                match raw.records[part].kind() {
+                    kind::USER_DATA | kind::END => {}
+                    kind::GROUP if depth < MAX_DEPTH => todo.extend(raw.children[part].iter().rev().map(|&p| (p, depth + 1))),
+                    _ => {
+                        builder.walk(part, &on_sheet, false, (i, 0), 0);
+                        add_piece(raw, &mut builder, &mut sheet, part, &on_sheet, Some(c as u64));
+                    }
+                }
             }
             builder.paper = 1.0;
         }
-        let mut lines = Vec::new();
-        for batch in builder.batches.values() {
-            let point = |k: u32| [batch.mesh.positions[3 * k as usize], batch.mesh.positions[3 * k as usize + 1]];
-            lines.extend(batch.mesh.lines.as_chunks::<2>().0.iter().map(|pair| [point(pair[0]), point(pair[1])]));
-        }
-        let mut viewports = Vec::new();
-        let mut fills = Vec::new();
         for &c in raw.children[i].iter().filter(|&&c| raw.records[c].kind() == kind::VIEWPORT) {
             let Some(v) = shapes::viewport(&raw.records[c]) else { continue };
             let (kept, filled) = kept_drawing(raw, c, &v);
-            lines.extend(kept);
-            fills.extend(filled);
-            viewports.push(vwx_model::Viewport {
+            if !kept.is_empty() || !filled.is_empty() {
+                sheet.pieces.push(vwx_model::SheetPiece {
+                    id: c as u64,
+                    kind: "kept drawing".into(),
+                    plugin: None,
+                    viewport: Some(c as u64),
+                    lines: kept.len() as u32,
+                    fills: filled.len() as u32,
+                    texts: 0,
+                });
+            }
+            sheet.lines.extend(kept);
+            sheet.fills.extend(filled);
+            // the layers and classes it names, by their visibility there
+            let named = |list: &[(u32, i16)], visibility: i16| -> Vec<String> { list.iter().filter(|(_, v)| *v == visibility).filter_map(|(n, _)| raw.names.get(n).cloned()).collect() };
+            // (a list of layers not read hides none: it would hide them all)
+            let greyed_layers: Vec<String> = if !v.layers_read {
+                Vec::new()
+            } else {
+                design_layers.iter().filter(|(number, _)| v.layers.iter().any(|(n, visibility)| n == number && *visibility == 2)).map(|(_, name)| name.clone()).collect()
+            };
+            let hidden_layers: Vec<String> = if !v.layers_read {
+                Vec::new()
+            } else {
+                design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect()
+            };
+            sheet.viewports.push(vwx_model::Viewport {
                 id: c as u64,
                 name: raw.name(c).unwrap_or_default().to_string(),
                 min: v.min.map(|x| (x * SCALE) as f32),
@@ -369,14 +414,81 @@ fn sheets(raw: &Raw) -> Vec<vwx_model::Sheet> {
                 // a section viewport keeps what it cuts in a group tagged `hcsc`
                 section: raw.children[c].iter().filter(|&&g| raw.records[g].kind() == kind::GROUP).any(|&g| tagged(raw, g, &[b"hcsc"])),
                 // it shows the design layers it names as visible or greyed, and no others
-                hidden_layers: design_layers.iter().filter(|(number, _)| !v.layers.iter().any(|(n, visibility)| n == number && *visibility != -1)).map(|(_, name)| name.clone()).collect(),
-                hidden_classes: v.classes.iter().filter(|(_, visibility)| *visibility == -1).filter_map(|(n, _)| raw.names.get(n).cloned()).collect(),
+                hidden_layers,
+                hidden_classes: named(&v.classes, -1),
+                greyed_layers,
+                greyed_classes: named(&v.classes, 2),
+                crop: crop(raw, c, &v),
+                layers_read: v.layers_read,
             });
         }
-        let paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
-        out.push(vwx_model::Sheet { id: i as u64, number, title, lines, fills, texts, viewports, paper });
+        sheet.paper = raw::sheet_paper(layer.bytes).map(|(width, height, columns, rows)| vwx_model::Paper { width: width * SCALE, height: height * SCALE, columns, rows });
+        out.push(sheet);
     }
     out
+}
+
+/// Ends the piece of `sheet` that object `c` is: the lines `builder` drew of it (then cleared),
+/// the region it fills when it is a closed shape filled in one colour, and its texts, placed by
+/// `place`. An object that draws nothing gives no piece.
+fn add_piece(raw: &Raw, builder: &mut Builder<'_, '_>, sheet: &mut vwx_model::Sheet, c: usize, place: &Affine, viewport: Option<u64>) {
+    let before = (sheet.lines.len(), sheet.texts.len(), sheet.fills.len());
+    let r = &raw.records[c];
+    if matches!(r.kind(), kind::POLYGON | kind::POLYLINE | kind::RECTANGLE | kind::OVAL | kind::ROUNDED_RECTANGLE) {
+        let class = raw.by_ref.get(&r.class_id()).map(|&k| &raw.records[k]).filter(|k| k.kind() == kind::CLASS);
+        let outline = shapes::outline(r).filter(|o| o.len() >= 3 && o.iter().flatten().all(|x| x.is_finite()));
+        if let Some(outline) = outline.filter(|_| shapes::closed(r) && shapes::filled(r, class)) {
+            let color = shapes::fill_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(DEFAULT_COLOR);
+            let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+            // (a hatch is drawn as lines; its background, if any, is the fill)
+            if let Some(color) = styles::filling(raw, c, class, &outline, builder.paper, color, pen).color {
+                let on_sheet = |p: &P2| {
+                    let q = place.apply([p[0], p[1], 0.0]);
+                    [(q[0] * SCALE) as f32, (q[1] * SCALE) as f32]
+                };
+                sheet.fills.push(vwx_model::Fill { id: c as u64, outline: outline.iter().map(on_sheet).collect(), color });
+            }
+        }
+    }
+    for batch in std::mem::take(&mut builder.batches).into_values() {
+        let point = |k: u32| [batch.mesh.positions[3 * k as usize], batch.mesh.positions[3 * k as usize + 1]];
+        sheet.lines.extend(batch.mesh.lines.as_chunks::<2>().0.iter().map(|pair| [point(pair[0]), point(pair[1])]));
+    }
+    text_of(raw, c, place, &sheet.number, 0, &mut sheet.texts);
+    let (lines, texts, fills) = (sheet.lines.len() - before.0, sheet.texts.len() - before.1, sheet.fills.len() - before.2);
+    if lines + texts + fills == 0 {
+        return;
+    }
+    sheet.pieces.push(vwx_model::SheetPiece {
+        id: c as u64,
+        kind: crate::kinds::name(r.kind()).to_string(),
+        plugin: (r.kind() == kind::PLUG_IN_OBJECT).then(|| crate::records::plug_in(raw, c).cloned()).flatten(),
+        viewport,
+        lines: lines as u32,
+        fills: fills as u32,
+        texts: texts as u32,
+    });
+}
+
+/// The outline of the crop of viewport `c` on its sheet (metres): the shape its group tagged
+/// `porc` holds, in the millimetres of the sheet. The box of a viewport is that of its crop, so
+/// an outline whose bounds miss the box is not taken (nor one of fewer than three points).
+fn crop(raw: &Raw, c: usize, v: &shapes::Viewport) -> Vec<[f32; 2]> {
+    let Some(group) = raw.children[c].iter().copied().find(|&g| raw.records[g].kind() == kind::GROUP && is_crop(raw, g)) else { return Vec::new() };
+    let Some(outline) = raw.children[group].iter().filter_map(|&s| shapes::outline(&raw.records[s])).find(|o| o.len() >= 3) else { return Vec::new() };
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &outline {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let size = (v.max[0] - v.min[0]).max(v.max[1] - v.min[1]);
+    let near = |a: f64, b: f64| (a - b).abs() <= (0.01 * size).max(1.0);
+    if !(0..2).all(|k| near(lo[k], v.min[k]) && near(hi[k], v.max[k])) || outline.iter().flatten().any(|x| !x.is_finite()) {
+        return Vec::new();
+    }
+    outline.iter().map(|p| [(p[0] * SCALE) as f32, (p[1] * SCALE) as f32]).collect()
 }
 
 /// The saved views of a document: a type 49 record each, named in the name list, with the way
@@ -402,6 +514,9 @@ type Shown = (usize, usize, usize, [f32; 3], [f32; 3], usize);
 
 /// The batch that holds the symbol definitions of a library file.
 const LIBRARY: (usize, u32) = (usize::MAX, 0);
+/// Layer part of the batch key a definition's own form is drawn into (see [`definitions`]),
+/// beside the definition's record number.
+const DEFINITION: usize = usize::MAX - 1;
 
 struct Batch {
     mesh: Mesh,
@@ -431,6 +546,33 @@ struct Builder<'a, 'b> {
     /// The colour of the texture of the plug-in object whose parts are drawn: what a part
     /// without a texture of its own or of its class shows.
     inherited: Option<[u8; 3]>,
+    /// When drawing definitions on their own (see [`definitions`]): the form of each
+    /// definition drawn so far, so a symbol adds that form placed instead of walking its
+    /// definition again. `None` in the scene.
+    forms: Option<Forms>,
+    /// While a plan view is gathered: its shapes. The 2D shapes go here instead of into a
+    /// batch, and 3D objects are left out.
+    plan: Option<Vec<PlanShape>>,
+}
+
+/// The forms of the definitions drawn on their own so far, by definition record.
+#[derive(Default)]
+struct Forms {
+    solid: HashMap<usize, Option<Rc<Mesh>>>,
+    plan: HashMap<usize, Rc<Vec<PlanShape>>>,
+    /// The definitions being drawn, outermost first: a definition placed inside itself adds
+    /// nothing there.
+    chain: Vec<usize>,
+}
+
+/// A 2D shape of a plan view: its points (placed; millimetres while drawn, metres in a
+/// [`DefinitionForm`]), closed or not, its fill and its pen (none: not drawn so).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanShape {
+    pub points: Vec<P3>,
+    pub closed: bool,
+    pub fill: Option<[u8; 3]>,
+    pub pen: Option<[u8; 3]>,
 }
 
 impl Builder<'_, '_> {
@@ -439,6 +581,7 @@ impl Builder<'_, '_> {
         self.batches.entry(key).or_insert_with(|| {
             let layer = match key {
                 LIBRARY => "Symbols".into(),
+                (DEFINITION, _) => String::new(),
                 _ => raw::layer_name(raw.records[key.0].bytes).unwrap_or_else(|| "Layer".into()),
             };
             let layer_name = layer.clone();
@@ -695,6 +838,20 @@ impl Builder<'_, '_> {
         // the colour of its texture (or its class's), as a rendered view shows it, else that of
         // its fill
         let color = self.textures.of_object(raw, r, class).or(self.inherited).or_else(|| shapes::fill_index(r, class).and_then(|k| raw.palette.color(k))).unwrap_or(DEFAULT_COLOR);
+        // a definition drawn on its own leaves its Lighting Devices out: the importer places
+        // each device with its own instrument
+        if self.forms.is_some() && is_lighting_device(raw, i) {
+            return;
+        }
+        // a plan view holds the 2D shapes only
+        if self.plan.is_some()
+            && matches!(
+                r.kind(),
+                kind::CSG_SOLID | kind::NURBS_SURFACE | kind::EXTRUDE | kind::SOLID | kind::MULTIPLE_EXTRUDE | kind::SWEEP | kind::POLYGON_3D | kind::NURBS_CURVE | kind::LOCUS_3D | kind::LOCUS | kind::MESH
+            )
+        {
+            return;
+        }
         match r.kind() {
             kind::END | kind::USER_DATA => {}
             // a viewport shows the model on a sheet: what it holds is laid out by it, which is
@@ -849,6 +1006,17 @@ impl Builder<'_, '_> {
                 }
                 let z = self.elevation;
                 let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+                if self.plan.is_some() {
+                    let (filled, stroked) = (shapes::filled(r, class), shapes::stroked(r, class));
+                    let points = match shapes::outline(r) {
+                        Some(outline) => Some((outline, filled || shapes::closed(r))),
+                        None => shapes::two_points(r).or_else(|| (r.kind() == kind::ARC).then(|| shapes::arc(r)).flatten()).map(|p| (p, false)),
+                    };
+                    if let Some((points, closed)) = points.filter(|_| filled || stroked) {
+                        self.plan_shape(&points, closed, place, z, filled.then_some(color), stroked.then_some(pen));
+                    }
+                    return;
+                }
                 if let Some(outline) = shapes::outline(r) {
                     let outline = counter_clockwise(outline);
                     // a shape with a fill is a face (with the lines of its hatch), one without
@@ -879,6 +1047,10 @@ impl Builder<'_, '_> {
                 if let Some([a, b]) = shapes::line(r) {
                     let z = self.elevation;
                     let pen = shapes::pen_index(r, class).and_then(|k| raw.palette.color(k)).unwrap_or(PEN_COLOR);
+                    if self.plan.is_some() {
+                        self.plan_shape(&[a, b], false, place, z, None, Some(pen));
+                        return;
+                    }
                     self.pen_line(r, class, key, &[a, b], false, place, z, pen);
                 }
             }
@@ -893,6 +1065,20 @@ impl Builder<'_, '_> {
                     return;
                 }
                 let place = instance.placement.then(place);
+                // drawing definitions on their own: the form of the definition, drawn once
+                if self.forms.is_some() {
+                    if self.plan.is_some() {
+                        // (where 2D shapes are left out, so is its plan view)
+                        if !nested {
+                            let view = self.definition_plan(definition);
+                            let out = self.plan.as_mut().expect("gathering a plan view");
+                            out.extend(view.iter().map(|s| PlanShape { points: s.points.iter().map(|&p| place.apply(p)).collect(), ..s.clone() }));
+                        }
+                    } else if let Some(form) = self.definition_solid(definition) {
+                        self.add_form(key, &form, &place);
+                    }
+                    return;
+                }
                 let before = self.form(key);
                 for &c in &raw.children[definition] {
                     self.walk(c, &place, true, key, depth + 1);
@@ -941,6 +1127,103 @@ impl Builder<'_, '_> {
                 self.inherited = outer;
             }
         }
+    }
+
+    /// Adds a shape of a plan view: `points` in the coordinates of its object, at height `z`,
+    /// placed by `place`.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_shape(&mut self, points: &[P2], closed: bool, place: &Affine, z: f64, fill: Option<[u8; 3]>, pen: Option<[u8; 3]>) {
+        if points.len() < 2 || points.iter().flatten().any(|c| !c.is_finite()) {
+            return;
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            plan.push(PlanShape { points: points.iter().map(|p| place.apply([p[0], p[1], z])).collect(), closed, fill, pen });
+        }
+    }
+
+    /// Adds `form` (a definition's own triangles, metres) placed by `place` to batch `key`.
+    fn add_form(&mut self, key: (usize, u32), form: &Mesh, place: &Affine) {
+        let flip = place.mirrors();
+        let mesh = &mut self.batch(key).mesh;
+        let base = (mesh.positions.len() / 3) as u32;
+        let count = form.positions.len() / 3;
+        for p in form.positions.as_chunks::<3>().0 {
+            let q = place.apply(p.map(|c| f64::from(c) / SCALE));
+            mesh.positions.extend(q.map(|c| (c * SCALE) as f32));
+        }
+        for n in form.normals.as_chunks::<3>().0 {
+            let n = place.direction(n.map(f64::from));
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12) * if flip { -1.0 } else { 1.0 };
+            mesh.normals.extend(n.map(|c| (c / len) as f32));
+        }
+        if let Some(colors) = mesh.colors.as_mut() {
+            match &form.colors {
+                Some(c) if c.len() == count => colors.extend_from_slice(c),
+                _ => colors.extend(std::iter::repeat_n([DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 255], count)),
+            }
+        }
+        for t in form.indices.as_chunks::<3>().0 {
+            let t = if flip { [t[0], t[2], t[1]] } else { *t };
+            mesh.indices.extend(t.map(|k| base + k));
+        }
+    }
+
+    /// The 3D form of definition `d` in its own coordinates (its triangles; its 2D shapes are
+    /// its plan view), drawn the first time it is asked for. `None` when it has no triangles,
+    /// or while it is being drawn (a definition placed inside itself).
+    fn definition_solid(&mut self, d: usize) -> Option<Rc<Mesh>> {
+        let forms = self.forms.as_mut()?;
+        if let Some(form) = forms.solid.get(&d) {
+            return form.clone();
+        }
+        if forms.chain.contains(&d) || forms.chain.len() >= MAX_DEPTH {
+            return None;
+        }
+        forms.chain.push(d);
+        let key = (DEFINITION, d as u32);
+        let (redraw, inherited, elevation) = (std::mem::replace(&mut self.redraw, false), self.inherited.take(), std::mem::replace(&mut self.elevation, 0.0));
+        let raw = self.raw;
+        for &c in &raw.children[d] {
+            self.walk(c, &Affine::IDENTITY, true, key, 1);
+        }
+        (self.redraw, self.inherited, self.elevation) = (redraw, inherited, elevation);
+        let form = self.batches.remove(&key).map(|b| b.mesh).filter(|m| !m.indices.is_empty()).map(Rc::new);
+        let forms = self.forms.as_mut().expect("drawing definitions");
+        forms.chain.pop();
+        forms.solid.insert(d, form.clone());
+        form
+    }
+
+    /// The plan view of definition `d` in its own coordinates: its 2D shapes and those of
+    /// what it holds, drawn the first time it is asked for. Empty while it is being drawn.
+    fn definition_plan(&mut self, d: usize) -> Rc<Vec<PlanShape>> {
+        let Some(forms) = self.forms.as_mut() else {
+            return Rc::default();
+        };
+        if let Some(plan) = forms.plan.get(&d) {
+            return plan.clone();
+        }
+        // (the chain holds the definitions of a plan view as their complement, apart from
+        // those of a 3D form)
+        let mark = !d;
+        if forms.chain.contains(&mark) || forms.chain.len() >= MAX_DEPTH {
+            return Rc::default();
+        }
+        forms.chain.push(mark);
+        let key = (DEFINITION, d as u32);
+        let outer = self.plan.replace(Vec::new());
+        let (redraw, inherited, elevation) = (std::mem::replace(&mut self.redraw, false), self.inherited.take(), std::mem::replace(&mut self.elevation, 0.0));
+        let raw = self.raw;
+        for &c in &raw.children[d] {
+            self.walk(c, &Affine::IDENTITY, false, key, 1);
+        }
+        (self.redraw, self.inherited, self.elevation) = (redraw, inherited, elevation);
+        let plan = Rc::new(std::mem::replace(&mut self.plan, outer).unwrap_or_default());
+        self.batches.remove(&key);
+        let forms = self.forms.as_mut().expect("drawing definitions");
+        forms.chain.pop();
+        forms.plan.insert(d, plan.clone());
+        plan
     }
 
     /// Draws the cached solid body of object `i` (its child of type 114). With `approximate`
@@ -1088,6 +1371,175 @@ impl Builder<'_, '_> {
             mesh.indices.extend(t.map(|k| base + k as u32));
         }
     }
+}
+
+/// A symbol definition drawn on its own, in its own coordinates (metres, Z up): what a placed
+/// symbol of it shows, to be placed once per symbol by whoever reads it.
+#[derive(Clone, Debug, Default)]
+pub struct DefinitionForm {
+    /// The definition's record.
+    pub record: usize,
+    /// Its name, as placed symbols name it.
+    pub name: String,
+    /// Its triangles: points (x, y, z, metres) shared by the triangles of `indices`, with the
+    /// colour most of its surface has. What it holds is part of it, placed symbols included
+    /// and Lighting Devices left out.
+    pub positions: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub color: [u8; 3],
+    /// Its plan view: its 2D shapes, in metres (z left out: it lies on the plan).
+    pub plan: Vec<PlanShape>,
+}
+
+/// Whether record `i` is a Lighting Device (a plug-in object of that name).
+fn is_lighting_device(raw: &Raw, i: usize) -> bool {
+    raw.records[i].kind() == kind::PLUG_IN_OBJECT && crate::records::plug_in(raw, i).map(String::as_str) == Some("Lighting Device")
+}
+
+/// The symbol definitions placed in the model, in record order:
+/// - those of the symbols on a design layer (in a group or not);
+/// - the instrument of a Lighting Device (the first symbol right under it), where the device
+///   is on a design layer or inside a definition that is placed so.
+///
+/// A symbol inside a definition is part of that definition's form, and the symbols other
+/// plug-in objects hold (and a device's accessories) are part of theirs: neither is drawn
+/// on its own.
+pub fn placed_definitions(raw: &Raw) -> Vec<usize> {
+    // the nearest container of `i` that is not a group
+    let container = |i: usize| {
+        let mut up = raw.parents[i];
+        let mut steps = 0;
+        while let Some(p) = up {
+            if raw.records[p].kind() != kind::GROUP || steps > 64 {
+                break;
+            }
+            up = raw.parents[p];
+            steps += 1;
+        }
+        up
+    };
+    let definition_of = |s: usize| shapes::instance(&raw.records[s]).and_then(|x| raw.by_ref.get(&x.definition).copied()).filter(|&d| raw.records[d].kind() == kind::SYMBOL_DEFINITION);
+    let mut symbols_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for s in (0..raw.records.len()).filter(|&s| raw.records[s].kind() == kind::SYMBOL) {
+        if let Some(d) = definition_of(s) {
+            symbols_of.entry(d).or_default().push(s);
+        }
+    }
+    // whether what sits right in `c` (through groups) is in the model: `c` is a design layer, or
+    // a definition one of whose symbols is (a definition being asked about counts as not)
+    fn in_model(raw: &Raw, c: Option<usize>, container: &dyn Fn(usize) -> Option<usize>, symbols_of: &HashMap<usize, Vec<usize>>, known: &mut HashMap<usize, bool>) -> bool {
+        let Some(c) = c else {
+            return false;
+        };
+        match raw.records[c].kind() {
+            kind::LAYER => true,
+            kind::SYMBOL_DEFINITION => {
+                if let Some(&k) = known.get(&c) {
+                    return k;
+                }
+                known.insert(c, false);
+                let placed = symbols_of.get(&c).is_some_and(|list| list.iter().any(|&s| in_model(raw, container(s), container, symbols_of, known)));
+                known.insert(c, placed);
+                placed
+            }
+            _ => false,
+        }
+    }
+    let mut known = HashMap::new();
+    let mut out: Vec<usize> = Vec::new();
+    for (&d, list) in &symbols_of {
+        let placed = list.iter().any(|&s| match container(s) {
+            Some(c) if raw.records[c].kind() == kind::LAYER => true,
+            // the instrument: the first symbol right under a device that is in the model
+            Some(c) if raw.parents[s] == Some(c) && is_lighting_device(raw, c) => {
+                raw.children[c].iter().copied().find(|&k| raw.records[k].kind() == kind::SYMBOL) == Some(s) && in_model(raw, container(c), &container, &symbols_of, &mut known)
+            }
+            _ => false,
+        });
+        if placed {
+            out.push(d);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Draws each of `wanted` (symbol definition records) on its own: its 3D form and its plan
+/// view. A definition placed inside another is drawn once and its form placed where it is
+/// used; one placed inside itself adds nothing there. Definitions with neither triangles nor
+/// a plan view are left out.
+pub fn definitions(raw: &Raw, wanted: &[usize]) -> Vec<DefinitionForm> {
+    let mut builder = Builder {
+        raw,
+        batches: BTreeMap::new(),
+        elevation: 0.0,
+        bodies: HashMap::new(),
+        drawn: Vec::new(),
+        redraw: false,
+        paper: 1.0,
+        textures: crate::textures::Colours::default(),
+        inherited: None,
+        forms: Some(Forms::default()),
+        plan: None,
+    };
+    let mut out = Vec::new();
+    for &d in wanted {
+        if raw.records.get(d).is_none_or(|r| r.kind() != kind::SYMBOL_DEFINITION) {
+            continue;
+        }
+        let solid = builder.definition_solid(d);
+        let plan = builder.definition_plan(d);
+        let (positions, indices, color) = solid.as_deref().map(welded).unwrap_or_default();
+        if indices.is_empty() && plan.is_empty() {
+            continue;
+        }
+        let plan = plan.iter().map(|s| PlanShape { points: s.points.iter().map(|p| p.map(|c| c * SCALE)).collect(), ..s.clone() }).collect();
+        let name = raw.names.get(&raw.records[d].ref_id()).cloned().or_else(|| raw.name(d).map(str::to_string)).unwrap_or_default();
+        out.push(DefinitionForm { record: d, name, positions, indices, color, plan });
+    }
+    out
+}
+
+/// The triangles of `mesh` on shared points (points equal to the bit merged, those of no
+/// triangle and triangles of no area left out), and the colour most of its points have.
+fn welded(mesh: &Mesh) -> (Vec<f32>, Vec<u32>, [u8; 3]) {
+    let source = mesh.positions.as_chunks::<3>().0;
+    let mut at: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut votes: HashMap<[u8; 3], usize> = HashMap::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let Some(corners) = t.iter().map(|&k| source.get(k as usize)).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        if corners.iter().flat_map(|c| c.iter()).any(|c| !c.is_finite()) {
+            continue;
+        }
+        let ids: Vec<u32> = corners
+            .iter()
+            .map(|p| {
+                // (-0.0 and 0.0 are one point)
+                let bits = p.map(|c| if c == 0.0 { 0 } else { c.to_bits() });
+                *at.entry(bits).or_insert_with(|| {
+                    positions.extend_from_slice(*p);
+                    (positions.len() / 3 - 1) as u32
+                })
+            })
+            .collect();
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+            continue;
+        }
+        indices.extend_from_slice(&ids);
+        if let Some(colors) = &mesh.colors {
+            for &k in t {
+                if let Some(c) = colors.get(k as usize) {
+                    *votes.entry([c[0], c[1], c[2]]).or_default() += 1;
+                }
+            }
+        }
+    }
+    let color = votes.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(DEFAULT_COLOR, |(c, _)| c);
+    (positions, indices, color)
 }
 
 /// True when two rings are the same points, to a thousandth of their size.
@@ -1576,7 +2028,8 @@ pub(crate) mod tests {
         let v = &sheet.viewports[0];
         assert_eq!((v.name.as_str(), v.min, v.max, v.scale, v.forward), ("GF Plan", [-0.369, 0.027], [0.172, 0.275], 50.0, [0.0, 0.0, -1.0]));
         assert_eq!(v.origin, [-0.2, 0.1]);
-        // it names no layers: it shows none of the design layers (here there are none)
+        // it names no layers: a list not read, which hides nothing
+        assert!(!v.layers_read);
         assert!(v.hidden_layers.is_empty() && v.hidden_classes.is_empty());
         // its own line, and the line its viewport keeps: 100 mm long on the sheet, from the origin of the view
         // then the annotation of the viewport (50 mm on the sheet), then the line the viewport keeps
@@ -1587,6 +2040,79 @@ pub(crate) mod tests {
         assert_eq!(sheet.fills[0].outline, [[-0.2, 0.1], [-0.18, 0.1], [-0.18, 0.11], [-0.2, 0.11]]);
         // the text of the title block, where the block is
         assert_eq!((sheet.texts[0].text.as_str(), sheet.texts[0].at), ("Plans", [0.105, 0.06, 0.0]));
+        // object by object: the line of the sheet, the title block (its text), the annotation of
+        // the viewport (record 6), then what the viewport keeps
+        let pieces: Vec<(u64, &str, Option<u64>, u32, u32, u32)> = sheet.pieces.iter().map(|p| (p.id, p.kind.as_str(), p.viewport, p.lines, p.fills, p.texts)).collect();
+        assert_eq!(
+            pieces,
+            [(2, "line", None, 1, 0, 0), (3, "plug-in object", None, 0, 0, 1), (12, "line", Some(6), 1, 0, 0), (6, "kept drawing", Some(6), 1, 1, 0)]
+        );
+        // every line, fill and text of the sheet is in a piece
+        let sums = sheet.pieces.iter().fold((0, 0, 0), |(l, f, t), p| (l + p.lines as usize, f + p.fills as usize, t + p.texts as usize));
+        assert_eq!(sums, (sheet.lines.len(), sheet.fills.len(), sheet.texts.len()));
+        // no crop group: no crop
+        assert!(v.crop.is_empty());
+    }
+
+    #[test]
+    fn the_crop_of_a_viewport_is_taken_when_it_fills_its_box() {
+        let mut sheet = layer("001", 0.0);
+        sheet[0x24c] = 2;
+        let mut tag = record(kind::USER_DATA, 84, &[]);
+        tag[0x50..0x54].copy_from_slice(b"porc");
+        // a viewport whose box is 100 x 50 mm from (-50, -25), cropped by a rectangle of that box
+        let viewport = || record(kind::VIEWPORT, 1082, &[(0x68, 25.0), (0x70, -50.0), (0x78, -25.0), (0x80, 50.0), (0x23e, 1.0), (0x25e, 1.0), (0x27e, 1.0), (0x2e4, 50.0)]);
+        let crop = |w: f64| {
+            // from (-50, -25) (y, then x), along x
+            let mut r = record(kind::RECTANGLE, 188, &[(0x8c, -25.0), (0x94, -50.0), (0xa4, 1.0), (0xac, w), (0xb4, 50.0)]);
+            r[0x64] = 1;
+            r
+        };
+        let records = vec![
+            tagged(sheet, 1, 1, 0),
+            tagged(viewport(), 2, 0, 0),
+            tagged(record(kind::GROUP, 204, &[]), 3, 0, 0),
+            tagged(tag.clone(), 4, 0, 0),
+            tagged(crop(100.0), 4, 0, 0),
+            tagged(record(kind::END, 88, &[]), 4, 0, 0),
+            tagged(record(kind::END, 88, &[]), 3, 0, 0),
+            // one whose crop misses its box is taken uncropped
+            tagged(viewport(), 2, 0, 0),
+            tagged(record(kind::GROUP, 204, &[]), 5, 0, 0),
+            tagged(tag, 6, 0, 0),
+            tagged(crop(10.0), 6, 0, 0),
+            tagged(record(kind::END, 88, &[]), 6, 0, 0),
+            tagged(record(kind::END, 88, &[]), 5, 0, 0),
+            tagged(record(kind::END, 88, &[]), 2, 0, 0),
+        ];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let sheet = &sheets(&raw)[0];
+        assert_eq!(sheet.viewports.len(), 2);
+        let crop = &sheet.viewports[0].crop;
+        assert!(crop.len() >= 4, "{crop:?}");
+        let (lo, hi) = crop.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        assert!((lo[0] + 0.05).abs() < 1e-6 && (lo[1] + 0.025).abs() < 1e-6 && (hi[0] - 0.05).abs() < 1e-6 && (hi[1] - 0.025).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(sheet.viewports[1].crop.is_empty());
+    }
+
+    #[test]
+    fn a_filled_shape_on_a_sheet_gives_its_fill_with_its_piece() {
+        let mut sheet = layer("001", 0.0);
+        sheet[0x24c] = 2;
+        // a rectangle of 40 x 20 mm from the origin, filled, no pen
+        let mut block = record(kind::RECTANGLE, 188, &[(0xa4, 1.0), (0xac, 40.0), (0xb4, 20.0)]);
+        block[0x64] = 1;
+        let records = vec![tagged(sheet, 1, 1, 0), tagged(block, 2, 0, 0), tagged(record(kind::END, 88, &[]), 2, 0, 0)];
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let sheet = &sheets(&raw)[0];
+        assert_eq!(sheet.fills.len(), 1);
+        assert_eq!(sheet.pieces.len(), 1);
+        assert_eq!((sheet.pieces[0].id, sheet.pieces[0].fills), (1, 1));
+        let outline = &sheet.fills[0].outline;
+        let (lo, hi) = outline.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        assert!(lo[0].abs() < 1e-6 && lo[1].abs() < 1e-6 && (hi[0] - 0.04).abs() < 1e-6 && (hi[1] - 0.02).abs() < 1e-6, "{lo:?} {hi:?}");
     }
 
     #[test]
@@ -1679,5 +2205,160 @@ pub(crate) mod tests {
         assert_eq!(&scene.meshes[0].normals[..3], &[0.0, 0.0, 1.0]);
         // on the elevation of its layer
         assert_eq!(scene.meshes[0].positions[2], 3.0);
+    }
+
+    /// A symbol of the definition numbered `definition` under the parent at `parent`, turned 90
+    /// degrees and put at (3000, 1000), followed by its end under `own`.
+    fn symbol_of(definition: u32, parent: u64, own: u64) -> Vec<Vec<u8>> {
+        let mut symbol = record(kind::SYMBOL, 280, &[(0x9e, 1.0), (0xae, -1.0), (0xd6, 1.0), (0xde, 3000.0), (0xe6, 1000.0), (0x100, 1.0), (0x108, 1.0), (0x110, 1.0)]);
+        symbol[0x8e..0x92].copy_from_slice(&definition.to_le_bytes());
+        vec![tagged(symbol, parent, 0, 0), tagged(record(kind::END, 88, &[]), own, 0, 0)]
+    }
+
+    #[test]
+    fn a_placed_definition_is_drawn_on_its_own_in_its_own_coordinates() {
+        let mut records = vec![tagged(names(&[(30, "Blok")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(layer("Ontwerplaag-1", 0.0), 1, 1, 0));
+        records.extend(symbol_of(30, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        assert_eq!(placed_definitions(&raw), vec![1]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 1);
+        let f = &forms[0];
+        assert_eq!((f.record, f.name.as_str()), (1, "Blok"));
+        // the box where the definition has it, not where the symbol puts it; its eight corners
+        // shared by its twelve triangles
+        assert_eq!(f.indices.len() / 3, 12);
+        assert_eq!(f.positions.len() / 3, 8);
+        let m = Mesh { positions: f.positions.clone(), ..Mesh::default() };
+        assert_eq!(bounds(&m), ([0.0, 0.0, 0.0], [1.0, 0.5, 3.0]));
+        // (its profile is part of the extrude, not a plan view)
+        assert!(f.plan.is_empty());
+    }
+
+    #[test]
+    fn definitions_inside_definitions_are_drawn_once_and_never_inside_themselves() {
+        // "Blok" holds the box and a symbol of itself; "Twee" holds two symbols of "Blok"
+        let mut records = vec![tagged(names(&[(30, "Blok"), (31, "Twee")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend(box_records(9, 10));
+        records.extend(symbol_of(30, 9, 21));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        records.extend(symbol_of(30, 11, 22));
+        records.extend(symbol_of(30, 11, 23));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let blok = raw.by_ref[&30];
+        let twee = raw.by_ref[&31];
+        // only "Twee" is placed in the model; "Blok" is part of it
+        assert_eq!(placed_definitions(&raw), vec![twee]);
+        let forms = definitions(&raw, &[blok, twee]);
+        assert_eq!(forms.len(), 2);
+        assert_eq!((forms[0].name.as_str(), forms[0].indices.len() / 3), ("Blok", 12));
+        assert_eq!((forms[1].name.as_str(), forms[1].indices.len() / 3), ("Twee", 24));
+        // a box turned 90 degrees and put at (3000, 1000): x from 2.5 to 3, y from 1 to 2
+        let m = Mesh { positions: forms[1].positions.clone(), ..Mesh::default() };
+        assert_eq!(bounds(&m), ([2.5, 1.0, 0.0], [3.0, 2.0, 3.0]));
+    }
+
+    /// A Lighting Device under the parent at `parent`, its parts at `own`: its record (format
+    /// `format`), then `parts`, then its end.
+    fn lighting_device(parent: u64, own: u64, format: u32, parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let object = record(kind::PLUG_IN_OBJECT, 433, &[(0xf0, 1.0), (0x110, 1.0), (0x130, 1.0)]);
+        let mut data = record(kind::RECORD, 0x56, &[]);
+        data[0x50..0x54].copy_from_slice(&format.to_le_bytes());
+        let mut out = vec![tagged(object, parent, 0, 0), tagged(data, own, 0, 0)];
+        out.extend(parts);
+        out.push(tagged(record(kind::END, 88, &[]), own, 0, 0));
+        out
+    }
+
+    #[test]
+    fn only_definitions_in_the_model_are_drawn_and_without_their_lighting_devices() {
+        // "Body" is a box. "Holder" holds a Lighting Device (its instrument a symbol of "Body",
+        // an accessory of "Spare" in a group) beside a box of its own; it is placed on the layer.
+        // "Spare" is also held by another plug-in object on the layer.
+        let mut records = vec![tagged(names(&[(30, "Body"), (31, "Holder"), (32, "Spare"), (40, "Lighting Device")]), 1, 0, 0)];
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0));
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        let mut parts = symbol_of(30, 12, 24);
+        parts.push(tagged(record(kind::GROUP, 204, &[]), 12, 0, 0));
+        parts.extend(symbol_of(32, 27, 28));
+        parts.push(tagged(record(kind::END, 88, &[]), 27, 0, 0));
+        records.extend(lighting_device(11, 12, 40, parts));
+        records.extend(box_records(11, 13));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 32, 0));
+        records.extend(box_records(14, 15));
+        records.push(tagged(record(kind::END, 88, &[]), 14, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 25));
+        records.push(tagged(record(kind::PLUG_IN_OBJECT, 433, &[(0xf0, 1.0), (0x110, 1.0), (0x130, 1.0)]), 20, 0, 0));
+        records.extend(symbol_of(32, 21, 26));
+        records.push(tagged(record(kind::END, 88, &[]), 21, 0, 0));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let (body, holder) = (raw.by_ref[&30], raw.by_ref[&31]);
+        // the instrument (its device is in the model through "Holder") and "Holder"; not "Spare"
+        assert_eq!(placed_definitions(&raw), vec![body, holder]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 2);
+        // "Holder" is its own box only: the device and its instrument are left out
+        assert_eq!((forms[1].name.as_str(), forms[1].indices.len() / 3), ("Holder", 12));
+        assert_eq!((forms[0].name.as_str(), forms[0].indices.len() / 3), ("Body", 12));
+    }
+
+    #[test]
+    fn a_definition_holding_only_a_lighting_device_draws_nothing() {
+        let mut records = vec![tagged(names(&[(30, "Body"), (31, "Holder"), (40, "Lighting Device")]), 1, 0, 0)];
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0));
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        records.extend(lighting_device(11, 12, 40, symbol_of(30, 12, 24)));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 25));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let (body, holder) = (raw.by_ref[&30], raw.by_ref[&31]);
+        assert_eq!(placed_definitions(&raw), vec![body, holder]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Body"]);
+    }
+
+    #[test]
+    fn the_plan_view_of_a_definition_holds_its_2d_shapes() {
+        let line = pen(record(kind::LINE, 140, &[(0x80, 1000.0)]));
+        let rect = pen(record(kind::RECTANGLE, 188, &[(0xa4, 1.0), (0xac, 1000.0), (0xb4, 500.0)]));
+        let mut records = vec![tagged(names(&[(30, "Plat")]), 1, 0, 0), tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0)];
+        records.extend([tagged(line, 9, 0, 0), tagged(rect, 9, 0, 0), tagged(record(kind::END, 88, &[]), 9, 0, 0)]);
+        records.push(tagged(layer("L", 2000.0), 1, 1, 0));
+        records.extend(symbol_of(30, 20, 20));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 1);
+        let f = &forms[0];
+        // no triangles, two shapes with a pen and no fill, in metres, flat (not at the height
+        // of the layer the symbol is on)
+        assert!(f.indices.is_empty());
+        assert_eq!(f.plan.len(), 2);
+        let near = |a: &[P3], b: &[P3]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-9));
+        assert!(near(&f.plan[0].points, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]), "{:?}", f.plan[0].points);
+        assert!(!f.plan[0].closed);
+        assert!(f.plan[1].closed);
+        assert!(f.plan.iter().all(|s| s.pen.is_some() && s.fill.is_none()));
+        let xs: Vec<f64> = f.plan[1].points.iter().map(|p| p[0]).collect();
+        assert!((xs.iter().copied().fold(f64::MIN, f64::max) - 1.0).abs() < 1e-9, "{xs:?}");
+        assert!(f.plan[1].points.iter().all(|p| p[2] == 0.0));
     }
 }
