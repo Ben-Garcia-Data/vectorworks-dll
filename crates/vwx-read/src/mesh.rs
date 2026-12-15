@@ -715,6 +715,11 @@ impl Builder<'_, '_> {
         // the colour of its texture (or its class's), as a rendered view shows it, else that of
         // its fill
         let color = self.textures.of_object(raw, r, class).or(self.inherited).or_else(|| shapes::fill_index(r, class).and_then(|k| raw.palette.color(k))).unwrap_or(DEFAULT_COLOR);
+        // a definition drawn on its own leaves its Lighting Devices out: the importer places
+        // each device with its own instrument
+        if self.forms.is_some() && is_lighting_device(raw, i) {
+            return;
+        }
         // a plan view holds the 2D shapes only
         if self.plan.is_some()
             && matches!(
@@ -1254,7 +1259,8 @@ pub struct DefinitionForm {
     /// Its name, as placed symbols name it.
     pub name: String,
     /// Its triangles: points (x, y, z, metres) shared by the triangles of `indices`, with the
-    /// colour most of its surface has. What it holds is part of it, placed symbols included.
+    /// colour most of its surface has. What it holds is part of it, placed symbols included
+    /// and Lighting Devices left out.
     pub positions: Vec<f32>,
     pub indices: Vec<u32>,
     pub color: [u8; 3],
@@ -1262,37 +1268,76 @@ pub struct DefinitionForm {
     pub plan: Vec<PlanShape>,
 }
 
-/// The symbol definitions placed in the model: those of the symbols on a design layer (in a
-/// group or not) and of those a plug-in object holds (the instrument of a Lighting Device).
-/// A symbol inside a definition is part of that definition's form. In record order.
+/// Whether record `i` is a Lighting Device (a plug-in object of that name).
+fn is_lighting_device(raw: &Raw, i: usize) -> bool {
+    raw.records[i].kind() == kind::PLUG_IN_OBJECT && crate::records::plug_in(raw, i).map(String::as_str) == Some("Lighting Device")
+}
+
+/// The symbol definitions placed in the model, in record order:
+/// - those of the symbols on a design layer (in a group or not);
+/// - the instrument of a Lighting Device (the first symbol right under it), where the device
+///   is on a design layer or inside a definition that is placed so.
+///
+/// A symbol inside a definition is part of that definition's form, and the symbols other
+/// plug-in objects hold (and a device's accessories) are part of theirs: neither is drawn
+/// on its own.
 pub fn placed_definitions(raw: &Raw) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    for (i, r) in raw.records.iter().enumerate() {
-        if r.kind() != kind::SYMBOL {
-            continue;
-        }
-        // the nearest definition, plug-in object or layer around it
+    // the nearest container of `i` that is not a group
+    let container = |i: usize| {
         let mut up = raw.parents[i];
         let mut steps = 0;
         while let Some(p) = up {
-            if matches!(raw.records[p].kind(), kind::SYMBOL_DEFINITION | kind::PLUG_IN_OBJECT | kind::LAYER) || steps > 64 {
+            if raw.records[p].kind() != kind::GROUP || steps > 64 {
                 break;
             }
             up = raw.parents[p];
             steps += 1;
         }
-        if up.is_some_and(|p| raw.records[p].kind() == kind::SYMBOL_DEFINITION) {
-            continue;
+        up
+    };
+    let definition_of = |s: usize| shapes::instance(&raw.records[s]).and_then(|x| raw.by_ref.get(&x.definition).copied()).filter(|&d| raw.records[d].kind() == kind::SYMBOL_DEFINITION);
+    let mut symbols_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for s in (0..raw.records.len()).filter(|&s| raw.records[s].kind() == kind::SYMBOL) {
+        if let Some(d) = definition_of(s) {
+            symbols_of.entry(d).or_default().push(s);
         }
-        let Some(&d) = shapes::instance(r).and_then(|s| raw.by_ref.get(&s.definition)) else {
-            continue;
+    }
+    // whether what sits right in `c` (through groups) is in the model: `c` is a design layer, or
+    // a definition one of whose symbols is (a definition being asked about counts as not)
+    fn in_model(raw: &Raw, c: Option<usize>, container: &dyn Fn(usize) -> Option<usize>, symbols_of: &HashMap<usize, Vec<usize>>, known: &mut HashMap<usize, bool>) -> bool {
+        let Some(c) = c else {
+            return false;
         };
-        if raw.records[d].kind() == kind::SYMBOL_DEFINITION {
+        match raw.records[c].kind() {
+            kind::LAYER => true,
+            kind::SYMBOL_DEFINITION => {
+                if let Some(&k) = known.get(&c) {
+                    return k;
+                }
+                known.insert(c, false);
+                let placed = symbols_of.get(&c).is_some_and(|list| list.iter().any(|&s| in_model(raw, container(s), container, symbols_of, known)));
+                known.insert(c, placed);
+                placed
+            }
+            _ => false,
+        }
+    }
+    let mut known = HashMap::new();
+    let mut out: Vec<usize> = Vec::new();
+    for (&d, list) in &symbols_of {
+        let placed = list.iter().any(|&s| match container(s) {
+            Some(c) if raw.records[c].kind() == kind::LAYER => true,
+            // the instrument: the first symbol right under a device that is in the model
+            Some(c) if raw.parents[s] == Some(c) && is_lighting_device(raw, c) => {
+                raw.children[c].iter().copied().find(|&k| raw.records[k].kind() == kind::SYMBOL) == Some(s) && in_model(raw, container(c), &container, &symbols_of, &mut known)
+            }
+            _ => false,
+        });
+        if placed {
             out.push(d);
         }
     }
     out.sort_unstable();
-    out.dedup();
     out
 }
 
@@ -1962,6 +2007,74 @@ pub(crate) mod tests {
         // a box turned 90 degrees and put at (3000, 1000): x from 2.5 to 3, y from 1 to 2
         let m = Mesh { positions: forms[1].positions.clone(), ..Mesh::default() };
         assert_eq!(bounds(&m), ([2.5, 1.0, 0.0], [3.0, 2.0, 3.0]));
+    }
+
+    /// A Lighting Device under the parent at `parent`, its parts at `own`: its record (format
+    /// `format`), then `parts`, then its end.
+    fn lighting_device(parent: u64, own: u64, format: u32, parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let object = record(kind::PLUG_IN_OBJECT, 433, &[(0xf0, 1.0), (0x110, 1.0), (0x130, 1.0)]);
+        let mut data = record(kind::RECORD, 0x56, &[]);
+        data[0x50..0x54].copy_from_slice(&format.to_le_bytes());
+        let mut out = vec![tagged(object, parent, 0, 0), tagged(data, own, 0, 0)];
+        out.extend(parts);
+        out.push(tagged(record(kind::END, 88, &[]), own, 0, 0));
+        out
+    }
+
+    #[test]
+    fn only_definitions_in_the_model_are_drawn_and_without_their_lighting_devices() {
+        // "Body" is a box. "Holder" holds a Lighting Device (its instrument a symbol of "Body",
+        // an accessory of "Spare" in a group) beside a box of its own; it is placed on the layer.
+        // "Spare" is also held by another plug-in object on the layer.
+        let mut records = vec![tagged(names(&[(30, "Body"), (31, "Holder"), (32, "Spare"), (40, "Lighting Device")]), 1, 0, 0)];
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0));
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        let mut parts = symbol_of(30, 12, 24);
+        parts.push(tagged(record(kind::GROUP, 204, &[]), 12, 0, 0));
+        parts.extend(symbol_of(32, 27, 28));
+        parts.push(tagged(record(kind::END, 88, &[]), 27, 0, 0));
+        records.extend(lighting_device(11, 12, 40, parts));
+        records.extend(box_records(11, 13));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 32, 0));
+        records.extend(box_records(14, 15));
+        records.push(tagged(record(kind::END, 88, &[]), 14, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 25));
+        records.push(tagged(record(kind::PLUG_IN_OBJECT, 433, &[(0xf0, 1.0), (0x110, 1.0), (0x130, 1.0)]), 20, 0, 0));
+        records.extend(symbol_of(32, 21, 26));
+        records.push(tagged(record(kind::END, 88, &[]), 21, 0, 0));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let (body, holder) = (raw.by_ref[&30], raw.by_ref[&31]);
+        // the instrument (its device is in the model through "Holder") and "Holder"; not "Spare"
+        assert_eq!(placed_definitions(&raw), vec![body, holder]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.len(), 2);
+        // "Holder" is its own box only: the device and its instrument are left out
+        assert_eq!((forms[1].name.as_str(), forms[1].indices.len() / 3), ("Holder", 12));
+        assert_eq!((forms[0].name.as_str(), forms[0].indices.len() / 3), ("Body", 12));
+    }
+
+    #[test]
+    fn a_definition_holding_only_a_lighting_device_draws_nothing() {
+        let mut records = vec![tagged(names(&[(30, "Body"), (31, "Holder"), (40, "Lighting Device")]), 1, 0, 0)];
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 30, 0));
+        records.extend(box_records(9, 10));
+        records.push(tagged(record(kind::END, 88, &[]), 9, 0, 0));
+        records.push(tagged(record(kind::SYMBOL_DEFINITION, 372, &[]), 1, 31, 0));
+        records.extend(lighting_device(11, 12, 40, symbol_of(30, 12, 24)));
+        records.push(tagged(record(kind::END, 88, &[]), 11, 0, 0));
+        records.push(tagged(layer("L", 0.0), 1, 1, 0));
+        records.extend(symbol_of(31, 20, 25));
+        let u = unpacked(records);
+        let raw = Raw::new(&u).unwrap();
+        let (body, holder) = (raw.by_ref[&30], raw.by_ref[&31]);
+        assert_eq!(placed_definitions(&raw), vec![body, holder]);
+        let forms = definitions(&raw, &placed_definitions(&raw));
+        assert_eq!(forms.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Body"]);
     }
 
     #[test]
