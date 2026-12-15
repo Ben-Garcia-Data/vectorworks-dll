@@ -48,7 +48,8 @@ pub fn unpack(data: &[u8]) -> Result<Unpacked> {
     let header = Header::parse(data).ok_or_else(|| Error::NotVwx("no Vectorworks header".into()))?;
     let start = header.body_at();
     let document = data.get(header.len..start).ok_or_else(|| Error::Corrupt("the document header runs past the end of the file".into()))?;
-    if let Some(body) = uncompressed_body(data, start) {
+    if is_plain(&header, data) {
+        let body = uncompressed_body(data, start)?;
         return Ok(Unpacked { header, document: document.to_vec(), body, blocks: 0 });
     }
     let mut body = Vec::new();
@@ -80,20 +81,25 @@ const COMPRESSED_AT: usize = 0x91;
 /// 0x48 and without payload.
 const SHORTEST_RECORD: usize = 0x48;
 
+/// Whether the body of the file is not compressed: only files saved by the 2018 and 2019
+/// versions (major 23 and 24) with a header of the current layout, whose byte at 0x91 is 0. Older
+/// files keep going the compressed way and are refused there by version.
+fn is_plain(header: &Header, data: &[u8]) -> bool {
+    header.len == 0x94 && matches!(header.saved.major, 23 | 24) && data.get(COMPRESSED_AT) == Some(&0)
+}
+
 /// The body of a file that was saved without compression: the records after the document header,
 /// each record shorter than [`RECORD_HEADER`] padded with zeros to that length, so that every
-/// record has a whole header. `None` when the header says the body is compressed, or when the
-/// bytes do not run as records exactly to the end of the file.
-fn uncompressed_body(data: &[u8], start: usize) -> Option<Vec<u8>> {
-    if *data.get(COMPRESSED_AT)? != 0 {
-        return None;
-    }
+/// record has a whole header. An error when the bytes do not run as records exactly to the end of
+/// the file.
+fn uncompressed_body(data: &[u8], start: usize) -> Result<Vec<u8>> {
     let mut body = Vec::with_capacity(data.len().saturating_sub(start));
     let mut at = start;
     while at < data.len() {
-        let len = usize::try_from(le::u64(data, at)?).ok()?;
+        let bad = || Error::Corrupt(format!("the record at {at:#x} of the uncompressed body does not fit the file"));
+        let len = le::u64(data, at).and_then(|n| usize::try_from(n).ok()).ok_or_else(bad)?;
         if len < SHORTEST_RECORD || len > data.len() - at {
-            return None;
+            return Err(bad());
         }
         let from = body.len();
         body.extend_from_slice(&data[at..at + len]);
@@ -103,7 +109,7 @@ fn uncompressed_body(data: &[u8], start: usize) -> Option<Vec<u8>> {
         }
         at += len;
     }
-    Some(body)
+    Ok(body)
 }
 
 /// One record of the body.
@@ -256,6 +262,7 @@ pub(crate) mod tests {
         body.extend(record(2, 2, &[1; 60]));
         let document = [7u8; 40];
         let mut data = crate::header::tests::header_2027(document.len() as u32, 0);
+        data[14..32].copy_from_slice(b"VW24.0.0 VW24.0.0\0");
         data[COMPRESSED_AT] = 0;
         data.extend(document);
         data.extend(&body);
@@ -269,9 +276,25 @@ pub(crate) mod tests {
         assert!(recs[1].payload().is_empty());
         assert_eq!(recs[2].payload(), [1; 60]);
         assert_eq!(parents(&recs), [None, Some(0), Some(0)]);
-        // bytes that do not run as records to the end are not taken for a body
-        data.push(0);
-        assert!(unpack(&data).is_err());
+        // saved by 2018 as well
+        let mut v23 = data.clone();
+        v23[14..32].copy_from_slice(b"VW23.0.6 VW23.0.6\0");
+        assert_eq!(unpack(&v23).unwrap().body.len(), u.body.len());
+        // bytes that do not run as records to the end are a damaged file
+        let mut cut = data.clone();
+        cut.push(0);
+        assert!(matches!(unpack(&cut), Err(Error::Corrupt(_))));
+        // a later version with the byte at 0x91 cleared still goes the compressed way
+        let mut later = file(&record(2, 1, &[0; 60]), 1000);
+        later[COMPRESSED_AT] = 0;
+        assert_eq!(unpack(&later).unwrap().blocks, 1);
+        // an older version is not walked as records: it fails on the compressed way as before
+        let mut old = crate::header::tests::header_2027(40, 0);
+        old[14..32].copy_from_slice(b"VW22.0.0 VW22.0.0\0");
+        old[COMPRESSED_AT] = 0;
+        old.extend([7u8; 40]);
+        old.extend(&body);
+        assert!(unpack(&old).is_err());
     }
 
     #[test]
