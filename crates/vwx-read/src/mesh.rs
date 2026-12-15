@@ -1431,52 +1431,147 @@ fn is_rig_member(raw: &Raw, i: usize) -> bool {
     if !matches!(plugin.as_str(), "TrussItem" | "Straight Truss" | "Lighting Pipe" | "Soft Goods") {
         return false;
     }
-    let has_path = matches!(plugin.as_str(), "Lighting Pipe" | "Soft Goods") && crate::entities::path(raw, i).is_some();
-    importer_takes_rig(plugin, &crate::records::of_object(raw, i), has_path)
+    let path = if matches!(plugin.as_str(), "Lighting Pipe" | "Soft Goods") { crate::entities::path(raw, i).as_ref().and_then(path_points_mm) } else { None };
+    importer_takes_rig(plugin, &crate::records::of_object(raw, i), path.as_ref().map(|(p, c)| (p.as_slice(), *c)))
+}
+
+/// The points (mm) and closedness of a path as `entities::path` gives it (metres).
+fn path_points_mm(path: &serde_json::Value) -> Option<(Vec<[f64; 3]>, bool)> {
+    let points = path.get("points")?.as_array()?.iter().map(|p| {
+        let c = |k: usize| p.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0) * 1000.0;
+        [c(0), c(1), c(2)]
+    });
+    Some((points.collect(), path.get("closed").and_then(serde_json::Value::as_bool).unwrap_or(false)))
 }
 
 /// Whether the importer makes a member of a rig plug-in `plugin` with these records (format
-/// name, values) and, for a pipe or soft goods, a path of its own: a straight or circle truss
-/// piece with a length (a circle also with its arc), a Straight Truss with a length, a pipe or
-/// soft goods with a path or a length to run along.
-fn importer_takes_rig(plugin: &str, records: &[(String, Vec<(String, crate::records::Value)>)], has_path: bool) -> bool {
+/// name, values) and, for a pipe or soft goods, the path of its own (points in mm, closed):
+/// the same rules, read the same way, as the importer's (`takeRigEntity`, `mmOf`), so a piece
+/// is never both left out here and refused there, nor drawn here and built there.
+/// - a TrussItem of ItemType Line (or none) with a length; Circle with an arc (a number) and a
+///   length or a diameter; any other ItemType is refused;
+/// - a Straight Truss with a length;
+/// - a pipe or soft goods: with a path of two points or more, when one of its segments is at
+///   least 1 mm; without one, when its length is.
+fn importer_takes_rig(plugin: &str, records: &[(String, Vec<(String, crate::records::Value)>)], path: Option<(&[[f64; 3]], bool)>) -> bool {
+    use crate::records::Value;
     let field = |format: &str, name: &str| records.iter().find(|r| r.0 == format).and_then(|r| r.1.iter().find(|v| v.0 == name)).map(|v| &v.1);
-    let positive = |format: &str, name: &str| field(format, name).and_then(leading_number).is_some_and(|n| n > 0.0);
-    let rig_length = positive("Rigging Object Info", "Length");
+    let mm = |format: &str, name: &str| field(format, name).map_or(0.0, mm_of);
+    let rig_length = mm("Rigging Object Info", "Length");
+    let or_rig = |v: f64| if v > 0.0 { v } else { rig_length };
+    // a run: along its path when it has one, else its length along its x axis
+    let runs = |length: f64| match path {
+        Some((points, closed)) if points.len() >= 2 => {
+            let dist = |a: &[f64; 3], b: &[f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+            points.windows(2).any(|w| dist(&w[0], &w[1]) >= 1.0) || (closed && dist(&points[points.len() - 1], &points[0]) >= 1.0)
+        }
+        _ => length >= 1.0,
+    };
     match plugin {
         "TrussItem" => {
             let item_type = match field("TrussItem", "ItemType") {
-                Some(crate::records::Value::Text(t)) => t.trim().to_lowercase(),
+                Some(Value::Text(t)) => t.trim().to_lowercase(),
+                // a number reads as its digits: no kind the importer knows
+                Some(Value::Integer(_) | Value::Number(_)) => "number".to_string(),
                 _ => String::new(),
             };
-            let length = positive("TrussItem", "Length") || rig_length;
+            let length = or_rig(mm("TrussItem", "Length"));
             match item_type.as_str() {
-                "" | "line" => length,
-                "circle" => positive("TrussItem", "Arc") && (length || positive("TrussItem", "Diameter")),
+                "" | "line" => length > 0.0,
+                "circle" => {
+                    let arc = match field("TrussItem", "Arc") {
+                        Some(Value::Integer(n)) => *n as f64,
+                        Some(Value::Number(n)) if n.is_finite() => *n,
+                        _ => 0.0,
+                    };
+                    let sweep = arc.to_radians();
+                    let radius = if sweep > 1e-6 && length > 0.0 { length / sweep } else { mm("TrussItem", "Diameter") * 0.5 };
+                    arc > 0.0 && radius > 0.0
+                }
                 _ => false,
             }
         }
-        "Straight Truss" => positive("Straight Truss", "LineLength") || rig_length,
-        "Lighting Pipe" => has_path || positive("Lighting Pipe", "TotalLength") || rig_length,
-        "Soft Goods" => has_path || positive("Soft Goods", "TTLSGLngthNum") || positive("Soft Goods", "AdjustableLength"),
+        "Straight Truss" => or_rig(mm("Straight Truss", "LineLength")) > 0.0,
+        "Lighting Pipe" => runs(or_rig(mm("Lighting Pipe", "TotalLength"))),
+        "Soft Goods" => {
+            let length = mm("Soft Goods", "TTLSGLngthNum");
+            runs(if length > 0.0 { length } else { mm("Soft Goods", "AdjustableLength") })
+        }
         _ => false,
     }
 }
 
-/// The number a record value holds: a number, or the number a text starts with ("3.5m").
-fn leading_number(v: &crate::records::Value) -> Option<f64> {
+/// A length in mm from a record value as the importer reads one: a number is mm; a text is a
+/// number (a comma may be the decimal mark) and a unit of mm, cm or m, none being mm. Any other
+/// unit, value or text is 0.
+fn mm_of(v: &crate::records::Value) -> f64 {
     use crate::records::Value;
-    let n = match v {
+    match v {
         Value::Integer(n) => *n as f64,
-        Value::Number(n) => *n,
-        Value::Text(t) => {
-            let t = t.trim();
-            let end = t.char_indices().find(|&(k, c)| !(c.is_ascii_digit() || c == '.' || ((c == '-' || c == '+') && k == 0))).map_or(t.len(), |(k, _)| k);
-            t[..end].parse::<f64>().ok()?
+        Value::Number(n) if n.is_finite() => *n,
+        Value::Text(t) => match parse_number(t) {
+            Some((n, unit)) => match unit.as_str() {
+                "" | "mm" => n,
+                "cm" => n * 10.0,
+                "m" => n * 1000.0,
+                _ => 0.0,
+            },
+            None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// A number at the start of `text` and the unit right after it (letters or #, lower case):
+/// "1.5 m", "290mm", "0,5m", "1,200", "1.234.567". Where a comma and a dot both appear, the
+/// later one is the decimal mark; a lone comma groups thousands only as "1,200" does.
+fn parse_number(text: &str) -> Option<(f64, String)> {
+    let b = text.as_bytes();
+    let mut k = text.len() - text.trim_start().len();
+    let start = k;
+    if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
+        k += 1;
+    }
+    let digits_from = k;
+    if k < b.len() && b[k].is_ascii_digit() {
+        while k < b.len() && (b[k].is_ascii_digit() || b[k] == b'.' || b[k] == b',') {
+            k += 1;
         }
-        _ => return None,
+    } else if k + 1 < b.len() && (b[k] == b'.' || b[k] == b',') && b[k + 1].is_ascii_digit() {
+        k += 1;
+        while k < b.len() && b[k].is_ascii_digit() {
+            k += 1;
+        }
+    } else {
+        return None;
+    }
+    let mut num = text[start..k].to_string();
+    let rest = text[k..].trim_start();
+    let unit: String = rest.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '#').collect::<String>().to_lowercase();
+    while num.ends_with('.') || num.ends_with(',') {
+        num.pop();
+    }
+    let body = &num[digits_from - start..];
+    // "1,200" / "1.234.567": a sign, one to three digits, then groups of three after `sep`
+    let grouped = |sep: char, min_groups: usize| {
+        let mut parts = body.split(sep);
+        let head = parts.next().unwrap_or("");
+        let groups: Vec<&str> = parts.collect();
+        (1..=3).contains(&head.len()) && head.bytes().all(|c| c.is_ascii_digit()) && groups.len() >= min_groups && groups.iter().all(|g| g.len() == 3 && g.bytes().all(|c| c.is_ascii_digit()))
     };
-    n.is_finite().then_some(n)
+    let (comma, dot) = (num.rfind(','), num.rfind('.'));
+    let num = match (comma, dot) {
+        (Some(c), Some(d)) => {
+            let group = if c > d { '.' } else { ',' };
+            num.replace(group, "").replace(',', ".")
+        }
+        (Some(_), None) if grouped(',', 1) => num.replace(',', ""),
+        (Some(_), None) => num.replace(',', "."),
+        (None, _) if grouped('.', 2) => num.replace('.', ""),
+        _ => num,
+    };
+    let value = num.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some((value, unit))
 }
 
 /// The symbol definitions placed in the model, in record order:
@@ -1785,24 +1880,46 @@ pub(crate) mod tests {
         use crate::records::Value;
         let rec = |format: &str, fields: &[(&str, Value)]| (format.to_string(), fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>());
         let text = |t: &str| Value::Text(t.into());
+        let truss = |fields: &[(&str, Value)]| importer_takes_rig("TrussItem", &[rec("TrussItem", fields)], None);
         // straight and circle pieces with a length: taken
-        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Line")), ("Length", text("3m"))])], false));
-        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("Length", Value::Number(2000.0))])], false));
-        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Circle")), ("Arc", Value::Number(90.0)), ("Diameter", Value::Number(4000.0))])], false));
+        assert!(truss(&[("ItemType", text("Line")), ("Length", text("3m"))]));
+        assert!(truss(&[("Length", Value::Number(2000.0))]));
+        assert!(truss(&[("ItemType", text("Circle")), ("Arc", Value::Number(90.0)), ("Diameter", Value::Number(4000.0))]));
         // a length from the rigging record will do
-        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("line"))]), rec("Rigging Object Info", &[("Length", text("2.5"))])], false));
+        assert!(importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("line"))]), rec("Rigging Object Info", &[("Length", text("2.5"))])], None));
         // corners, other pieces, no length: kept in the form
-        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Corner")), ("Length", Value::Number(500.0))])], false));
-        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Line")), ("Length", Value::Number(0.0))])], false));
-        assert!(!importer_takes_rig("TrussItem", &[rec("TrussItem", &[("ItemType", text("Circle")), ("Diameter", Value::Number(4000.0))])], false));
-        assert!(importer_takes_rig("Straight Truss", &[rec("Straight Truss", &[("LineLength", Value::Number(3000.0))])], false));
-        assert!(!importer_takes_rig("Straight Truss", &[], false));
-        // pipes and soft goods: a path, or a length to run along
-        assert!(importer_takes_rig("Lighting Pipe", &[], true));
-        assert!(importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", text("6000mm"))])], false));
-        assert!(!importer_takes_rig("Lighting Pipe", &[], false));
-        assert!(importer_takes_rig("Soft Goods", &[], true));
-        assert!(!importer_takes_rig("Soft Goods", &[rec("Soft Goods", &[("TTLSGLngthNum", Value::Number(0.0))])], false));
+        assert!(!truss(&[("ItemType", text("Corner")), ("Length", Value::Number(500.0))]));
+        assert!(!truss(&[("ItemType", text("Line")), ("Length", Value::Number(0.0))]));
+        assert!(!truss(&[("ItemType", text("Circle")), ("Diameter", Value::Number(4000.0))]));
+        // read as the importer reads them: a comma decimal mark and mm / cm / m only
+        assert!(truss(&[("ItemType", text("Line")), ("Length", text("0,5m"))]));
+        assert!(truss(&[("ItemType", text("Line")), ("Length", text("1,200"))]));
+        assert!(!truss(&[("ItemType", text("Line")), ("Length", text("10ft"))]));
+        assert!(!truss(&[("ItemType", text("Line")), ("Length", text("120in"))]));
+        // a circle's arc is a number only
+        assert!(!truss(&[("ItemType", text("Circle")), ("Arc", text("90")), ("Diameter", Value::Number(4000.0))]));
+        assert!(importer_takes_rig("Straight Truss", &[rec("Straight Truss", &[("LineLength", Value::Number(3000.0))])], None));
+        assert!(!importer_takes_rig("Straight Truss", &[], None));
+        // pipes and soft goods: a path with a segment of 1 mm or more, else a length
+        let path = [[0.0, 0.0, 0.0], [6000.0, 0.0, 0.0]];
+        let same = [[5.0, 5.0, 0.0], [5.0, 5.0, 0.0], [5.0, 5.2, 0.0]];
+        assert!(importer_takes_rig("Lighting Pipe", &[], Some((&path[..], false))));
+        assert!(!importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", Value::Number(6000.0))])], Some((&same[..], false))));
+        assert!(importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", text("6000mm"))])], None));
+        assert!(importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", text("6,5 m"))])], None));
+        assert!(!importer_takes_rig("Lighting Pipe", &[rec("Lighting Pipe", &[("TotalLength", text("20ft"))])], None));
+        assert!(!importer_takes_rig("Lighting Pipe", &[], None));
+        assert!(importer_takes_rig("Soft Goods", &[], Some((&path[..], false))));
+        assert!(!importer_takes_rig("Soft Goods", &[rec("Soft Goods", &[("TTLSGLngthNum", Value::Number(0.0))])], None));
+        assert!(importer_takes_rig("Soft Goods", &[rec("Soft Goods", &[("TTLSGLngthNum", Value::Number(0.0)), ("AdjustableLength", text("4 m"))])], None));
+        // the importer's number reading
+        assert_eq!(parse_number(" 1.5 m"), Some((1.5, "m".to_string())));
+        assert_eq!(parse_number("0,5m"), Some((0.5, "m".to_string())));
+        assert_eq!(parse_number("1.234.567"), Some((1234567.0, String::new())));
+        assert_eq!(parse_number("1.234,5mm"), Some((1234.5, "mm".to_string())));
+        assert_eq!(parse_number(",5"), Some((0.5, String::new())));
+        assert_eq!(parse_number("12'"), Some((12.0, String::new())));
+        assert_eq!(parse_number("ft"), None);
     }
 
     #[test]
