@@ -1,4 +1,4 @@
-//! Entities: every plug-in object, symbol instance and group of a file with what an importer
+//! Entities: every plug-in object, symbol instance, symbol definition and group of a file with what an importer
 //! needs to rebuild it as an object of its own: its plug-in, its placement, the symbol it
 //! places, where it sits in the tree and every record attached to it, decoded or not.
 //!
@@ -91,7 +91,7 @@ pub fn entities(raw: &Raw) -> Vec<Value> {
     let mut out = Vec::new();
     for (i, r) in raw.records.iter().enumerate() {
         let k = r.kind();
-        if !matches!(k, kind::PLUG_IN_OBJECT | kind::SYMBOL | kind::GROUP) {
+        if !matches!(k, kind::PLUG_IN_OBJECT | kind::SYMBOL | kind::GROUP | kind::SYMBOL_DEFINITION) {
             continue;
         }
         let mut e = Map::new();
