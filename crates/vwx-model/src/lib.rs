@@ -482,7 +482,7 @@ pub struct WorksheetPlacement {
 }
 
 /// A sheet layer: what is drawn on the paper itself (its title block, notes), in metres on
-/// paper, x right and y up. The views of the model it shows (its viewports) are not read yet.
+/// paper, x right and y up, with the views of the model it shows (its viewports).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sheet {
     pub id: u64,
@@ -496,6 +496,26 @@ pub struct Sheet {
     pub texts: Vec<Text>,
     /// The views of the model placed on it.
     pub viewports: Vec<Viewport>,
+    /// Its paper, when read: the size of its drawing area.
+    #[serde(default)]
+    pub paper: Option<Paper>,
+}
+
+/// The paper of a sheet layer: the size of its drawing area in metres on paper (the size it is
+/// printed and exported at), and how many pages of its printer that takes, across and down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Paper {
+    pub width: f64,
+    pub height: f64,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+impl Paper {
+    /// Wider than it is high.
+    pub fn landscape(&self) -> bool {
+        self.width > self.height
+    }
 }
 
 /// A region of a sheet filled in one colour (red, green, blue): its outline, and the object

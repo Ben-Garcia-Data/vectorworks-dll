@@ -195,6 +195,25 @@ pub fn layer_is_sheet(record: &[u8]) -> bool {
     layer_at(record, 0x24c).and_then(|at| record.get(at)) == Some(&2)
 }
 
+/// The paper of a sheet layer: `u16` pages across and down at 0x252 and 0x254 (2026 layout, see
+/// [`layer_texts`]), then the width and the height of its drawing area in inches, `f64` at 0x256
+/// and 0x25e. That size is the whole sheet (what it is printed and exported at), not one page:
+/// the pages are those of its printer it takes, rounded up. Returned: width and height in
+/// millimetres, pages across and down; `None` for a design layer (zeros there).
+///
+/// Checked in files saved by 2019 to 2025, where the fields move with the texts as the sheet flag
+/// does: sheets named A0 to A4 hold the sizes of those papers, two sheets exported as PDF have
+/// the page size of their PDF (A2 and A4 landscape), and a sheet of 594 by 420 mm on a printer
+/// of 7.93 by 11.33 inches takes 3 by 2 pages. No sheet saved by 2026 was at hand: 0x252 there
+/// is where the bytes around it (the flag at 0x24c) put it.
+pub fn sheet_paper(record: &[u8]) -> Option<(f64, f64, u16, u16)> {
+    let at = layer_at(record, 0x252)?;
+    let (across, down) = (le::u16(record, at)?, le::u16(record, at + 2)?);
+    let inches = |at| le::f64(record, at).filter(|v| v.is_finite() && *v > 0.0 && *v < 10_000.0);
+    let (width, height) = (inches(at + 4)?, inches(at + 12)?);
+    (across > 0 && down > 0).then_some((width * 25.4, height * 25.4, across, down))
+}
+
 /// True for a layer Vectorworks keeps for itself: named `__NNA_PrivateLayer` (32 of them in a
 /// garden design of 2027, holding the 3D symbols and images plug-in objects such as plants
 /// draw with). Vectorworks lists none of them among the layers of the document and draws none.
@@ -224,4 +243,41 @@ pub fn layer_elevation(record: &[u8]) -> f64 {
         Some(_) => return 0.0,
     };
     le::f64(record, at).filter(|z| z.is_finite() && (z.abs() < 1e9) && (*z == 0.0 || z.abs() > 1e-6)).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A layer record whose name and title start at `texts` (0x292 by 2021-2024, 0x2a2 by 2026),
+    /// with `fields` written at offsets of the 2026 layout.
+    fn layer(texts: usize, fields: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut r = vec![0u8; texts];
+        r[0x19] = kind::LAYER;
+        let shift = 0x2a2 - texts;
+        for (at, bytes) in fields {
+            r[at - shift..at - shift + bytes.len()].copy_from_slice(bytes);
+        }
+        for text in ["A2", ""] {
+            let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            r.extend((units.len() as u32).to_le_bytes());
+            r.extend(units);
+        }
+        r
+    }
+
+    #[test]
+    fn the_paper_of_a_sheet_moves_with_its_texts() {
+        // a sheet of 594 x 420 mm taking 3 x 2 pages of its printer, as one saved by 2024
+        let (width, height) = ((594.0f64 / 25.4).to_le_bytes(), (420.0f64 / 25.4).to_le_bytes());
+        let fields: [(usize, &[u8]); 4] = [(0x24c, &[2u8][..]), (0x252, &[3u8, 0, 2, 0][..]), (0x256, &width[..]), (0x25e, &height[..])];
+        for texts in [0x292, 0x2a2] {
+            let r = layer(texts, &fields);
+            assert!(layer_is_sheet(&r), "texts at {texts:#x}");
+            let (w, h, across, down) = sheet_paper(&r).unwrap();
+            assert!((w - 594.0).abs() < 1e-9 && (h - 420.0).abs() < 1e-9 && (across, down) == (3, 2), "texts at {texts:#x}");
+        }
+        // a design layer keeps zeros there
+        assert_eq!(sheet_paper(&layer(0x292, &[(0x24c, &[1u8][..])])), None);
+    }
 }

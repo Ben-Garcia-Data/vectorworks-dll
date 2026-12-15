@@ -114,35 +114,85 @@ pub struct Viewport {
     pub classes: Vec<(u32, i16)>,
 }
 
-/// A viewport (type 122): the box it takes on its sheet at 0x68 (top, left, bottom, right); a
-/// placement at 0x8c whose offset at 0xd4 is where the origin of the model lies, in the
-/// millimetres of the model; at 0x23e nine `f64`, where the x, y and z of the model point in
-/// the view (x right, y up, z towards the eye); the scale as an `f64` at 0x2e4 (pair 200/201:
-/// 50 and 100; views 203, 204; the eight viewports of `Residential New Construction.sta`, all
-/// 1 : 50, whose two plans have the origin of the model at the same x on their sheet).
+/// Where the fields of a viewport record lie: they move with the version that saved the file,
+/// and not all by the same amount.
+struct ViewportLayout {
+    /// The box on the sheet: top, left, bottom, right.
+    bounds: usize,
+    /// The offset of the placement: where the origin of the model lies.
+    origin: usize,
+    /// Nine `f64`: where the x, y and z of the model point in the view.
+    axes: usize,
+    scale: usize,
+    /// The counts of layers and of classes, after which the record ends with 8 bytes for each.
+    counts: usize,
+}
+
+/// The layouts of the viewport record by the version that saved it, newest first (see
+/// `docs/FORMAT.md` § Viewports): 2026, 2025, 2024, 2021-2022, 2020, 2019 (no file of 2018 or
+/// 2023 with a viewport was at hand). A record takes the layout whose counts are followed by
+/// exactly as many entries as the record has bytes left.
+static VIEWPORT_LAYOUTS: [ViewportLayout; 6] = [
+    ViewportLayout { bounds: 0x68, origin: 0xd4, axes: 0x23e, scale: 0x2e4, counts: 0x356 },
+    ViewportLayout { bounds: 0x68, origin: 0xd4, axes: 0x238, scale: 0x2de, counts: 0x350 },
+    ViewportLayout { bounds: 0x68, origin: 0xd4, axes: 0x238, scale: 0x2cc, counts: 0x33e },
+    ViewportLayout { bounds: 0x68, origin: 0xd4, axes: 0x238, scale: 0x2cc, counts: 0x33a },
+    ViewportLayout { bounds: 0x68, origin: 0xd0, axes: 0x234, scale: 0x2c8, counts: 0x336 },
+    ViewportLayout { bounds: 0x60, origin: 0xc8, axes: 0x22c, scale: 0x2c0, counts: 0x32e },
+];
+
+/// The layout of a viewport record: the one whose list of layers and classes ends the record
+/// exactly and whose axes are square (the entries of a list can pass for the counts of another
+/// layout); otherwise that of 2026.
+fn viewport_layout(r: &Record) -> &'static ViewportLayout {
+    let ends_at = |l: &&ViewportLayout| {
+        let (layers, classes) = (le::u16(r.bytes, l.counts), le::u16(r.bytes, l.counts + 2));
+        layers.zip(classes).is_some_and(|(a, b)| l.counts + 4 + 8 * (a as usize + b as usize) == r.bytes.len())
+    };
+    let square = |l: &&ViewportLayout| placement(r, l.axes).is_some_and(|p| axes_of(&p).is_some());
+    let mut ending = VIEWPORT_LAYOUTS.iter().filter(ends_at);
+    ending.clone().find(square).or_else(|| ending.next()).unwrap_or(&VIEWPORT_LAYOUTS[0])
+}
+
+/// The axes of a view from the rows of its matrix: its columns (what right, up and towards the
+/// eye are in the model), when they are of length 1 and square to each other.
+fn axes_of(p: &Affine) -> Option<[P3; 3]> {
+    let m = p.rows;
+    let axes = [0, 1, 2].map(|k| [m[0][k], m[1][k], m[2][k]]);
+    let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let square = (0..3).all(|i| (dot(axes[i], axes[i]) - 1.0).abs() < 1e-6 && dot(axes[i], axes[(i + 1) % 3]).abs() < 1e-6);
+    square.then_some(axes)
+}
+
+/// A viewport (type 122): the box it takes on its sheet (top, left, bottom, right); a placement
+/// whose offset is where the origin of the model lies, in the millimetres of the model; nine
+/// `f64`, where the x, y and z of the model point in the view (x right, y up, z towards the
+/// eye); the scale as an `f64`. In a file saved by 2026: the box at 0x68, the offset at 0xd4,
+/// the axes at 0x23e and the scale at 0x2e4 (pair 200/201: 50 and 100; views 203, 204; the eight
+/// viewports of `Residential New Construction.sta`, all 1 : 50, whose two plans have the origin
+/// of the model at the same x on their sheet). Older versions keep them elsewhere (see
+/// `VIEWPORT_LAYOUTS`).
 ///
-/// The record ends with what the viewport shows: `u16` counts of layers and of classes at 0x356
-/// and 0x358, then 8 bytes for each, the layers first: `u32` reference number, `i16`
+/// The record ends with what the viewport shows: `u16` counts of layers and of classes (0x356 and
+/// 0x358 in 2026), then 8 bytes for each, the layers first: `u32` reference number, `i16`
 /// visibility (0 visible, -1 invisible, 2 greyed), a `u16` (pairs 240 to 245). A viewport shows
 /// the layers it names as visible only: a new one names none.
 pub fn viewport(r: &Record) -> Option<Viewport> {
-    let (top, left, bottom, right) = (real(r, 0x68)?, real(r, 0x70)?, real(r, 0x78)?, real(r, 0x80)?);
+    let l = viewport_layout(r);
+    let b = l.bounds;
+    let (top, left, bottom, right) = (real(r, b)?, real(r, b + 8)?, real(r, b + 16)?, real(r, b + 24)?);
     // a viewport that was never drawn has a box without a size
     if [top, left, bottom, right].iter().any(|v| v.abs() > 1e7) || right <= left || top <= bottom {
         return None;
     }
-    let scale = real(r, 0x2e4).filter(|s| *s > 0.0).unwrap_or(1.0);
-    let at = xyz(r, 0xd4)?;
-    let m = placement(r, 0x23e)?.rows;
-    // the columns: what right, up and towards the eye are in the model
-    let axes = [0, 1, 2].map(|k| [m[0][k], m[1][k], m[2][k]]);
-    let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let square = (0..3).all(|i| (dot(axes[i], axes[i]) - 1.0).abs() < 1e-6 && dot(axes[i], axes[(i + 1) % 3]).abs() < 1e-6);
-    let (layer_count, class_count) = (le::u16(r.bytes, 0x356).unwrap_or(0) as usize, le::u16(r.bytes, 0x358).unwrap_or(0) as usize);
-    let entry = |k: usize| Some((le::u32(r.bytes, 0x35a + 8 * k)?, le::u16(r.bytes, 0x35e + 8 * k)? as i16));
+    let scale = real(r, l.scale).filter(|s| *s > 0.0).unwrap_or(1.0);
+    let at = xyz(r, l.origin)?;
+    let axes = axes_of(&placement(r, l.axes)?)?;
+    let (layer_count, class_count) = (le::u16(r.bytes, l.counts).unwrap_or(0) as usize, le::u16(r.bytes, l.counts + 2).unwrap_or(0) as usize);
+    let entry = |k: usize| Some((le::u32(r.bytes, l.counts + 4 + 8 * k)?, le::u16(r.bytes, l.counts + 8 + 8 * k)? as i16));
     let layers: Vec<(u32, i16)> = (0..layer_count).map_while(entry).collect();
     let classes: Vec<(u32, i16)> = (layer_count..layer_count + class_count).map_while(entry).collect();
-    square.then_some(Viewport { min: [left, bottom], max: [right, top], scale, origin: [at[0] / scale, at[1] / scale], axes, layers, classes })
+    Some(Viewport { min: [left, bottom], max: [right, top], scale, origin: [at[0] / scale, at[1] / scale], axes, layers, classes })
 }
 
 /// The way a view looks at the model (type 43, a child of a saved view or of a layer): at 0x9c
@@ -835,6 +885,56 @@ pub(crate) mod tests {
         // one that was never drawn (made by a script) has no box
         let never = [(0x68, 6.7e9), (0x70, -6.7e9), (0x78, -6.7e9), (0x80, 6.7e9), (0x23e, 1.0), (0x25e, 1.0), (0x27e, 1.0)];
         assert!(viewport(&rec(&record(kind::VIEWPORT, 866, &never))).is_none());
+    }
+
+    /// A viewport record laid out as `l`: on its sheet from (-100, -50) to (200, 150), 1 : 25,
+    /// the origin of the model at (-20, 40) on the sheet, seen from the front; it names one
+    /// layer (number 7, greyed) and two classes (20 visible, 21 invisible), which end the record.
+    fn viewport_laid_out(l: &ViewportLayout) -> Vec<u8> {
+        let (b, a) = (l.bounds, l.axes);
+        let reals = [(b, 150.0), (b + 8, -100.0), (b + 16, -50.0), (b + 24, 200.0), (l.origin, -500.0), (l.origin + 8, 1000.0), (a, 1.0), (a + 0x28, -1.0), (a + 0x38, 1.0), (l.scale, 25.0)];
+        let mut bytes = record(kind::VIEWPORT, l.counts + 4 + 3 * 8, &reals);
+        bytes[l.counts] = 1;
+        bytes[l.counts + 2] = 2;
+        for (k, (number, visibility)) in [(7u32, 2i16), (20, 0), (21, -1)].into_iter().enumerate() {
+            let at = l.counts + 4 + 8 * k;
+            bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());
+            bytes[at + 4..at + 6].copy_from_slice(&visibility.to_le_bytes());
+            bytes[at + 6] = 1;
+        }
+        bytes
+    }
+
+    #[test]
+    fn viewports_of_each_version_are_read_where_that_version_keeps_them() {
+        // 2026, 2025, 2024, 2021-2022, 2020, 2019: each is found by where its list ends the record
+        for (k, l) in VIEWPORT_LAYOUTS.iter().enumerate() {
+            let bytes = viewport_laid_out(l);
+            // (in that of 2019 the second entry passes for the counts of 2024: its axes do not)
+            assert!(std::ptr::eq(viewport_layout(&rec(&bytes)), l), "layout {k}");
+            let v = viewport(&rec(&bytes)).unwrap_or_else(|| panic!("layout {k}"));
+            assert_eq!((v.min, v.max, v.scale), ([-100.0, -50.0], [200.0, 150.0], 25.0), "layout {k}");
+            assert_eq!(v.origin, [-20.0, 40.0], "layout {k}");
+            assert_eq!(v.axes, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], "layout {k}");
+            assert_eq!((v.layers.as_slice(), v.classes.as_slice()), (&[(7, 2)][..], &[(20, 0), (21, -1)][..]), "layout {k}");
+        }
+    }
+
+    #[test]
+    fn viewport_of_2024_and_2021_as_the_controlled_pair() {
+        // the same viewport saved by 2024 (946 bytes) and by 2021 (942 bytes): the box, the
+        // placement, the axes and the scale at the same places, the list 4 bytes earlier
+        let reals = [(0x68, 22.2), (0x70, -58.0), (0x78, -51.025), (0x80, 22.2), (0x238, 1.0), (0x258, 1.0), (0x278, 1.0), (0x2cc, 50.0)];
+        for (len, counts) in [(946, 0x33e), (942, 0x33a)] {
+            let mut bytes = record(kind::VIEWPORT, len, &reals);
+            // five layers and nine classes
+            bytes[counts] = 5;
+            bytes[counts + 2] = 9;
+            let v = viewport(&rec(&bytes)).unwrap();
+            assert_eq!((v.min, v.max, v.scale, v.origin), ([-58.0, -51.025], [22.2, 22.2], 50.0, [0.0, 0.0]));
+            assert_eq!((v.layers.len(), v.classes.len()), (5, 9));
+            assert_eq!(v.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        }
     }
 
     #[test]
