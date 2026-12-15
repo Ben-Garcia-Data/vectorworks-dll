@@ -1344,7 +1344,7 @@ fn welded(mesh: &Mesh) -> (Vec<f32>, Vec<u32>, [u8; 3]) {
         let Some(corners) = t.iter().map(|&k| source.get(k as usize)).collect::<Option<Vec<_>>>() else {
             continue;
         };
-        if corners.iter().flatten().any(|c| !c.is_finite()) {
+        if corners.iter().flat_map(|c| c.iter()).any(|c| !c.is_finite()) {
             continue;
         }
         let ids: Vec<u32> = corners
